@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import csv
 import difflib
+import importlib.resources
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -29,6 +31,8 @@ from prompt_budget_guard.compressor import PromptCompressor, Strategy
 from prompt_budget_guard.estimator import TokenEstimator
 from prompt_budget_guard.packer import ContextPacker as FileContextPacker
 from prompt_budget_guard.tracker import UsageTracker
+
+from pbg_cli.dashboard_data import write_dashboard_data
 
 console = Console()
 
@@ -211,48 +215,71 @@ def compress_cmd(prompt: str, show_diff: bool, target_tokens: int | None) -> Non
 
 
 @main.command("dashboard")
-@click.option("--port", default=8080, show_default=True)
-def dashboard_cmd(port: int) -> None:
-    """Serve a minimal HTML usage dashboard on PORT."""
+@click.option(
+    "--data-dir",
+    type=click.Path(path_type=Path),
+    default=".",
+    show_default=True,
+    help="Directory for dashboard_data.json and dashboard.html.",
+)
+@click.option(
+    "--port",
+    default=8080,
+    show_default=True,
+    help="Port for the local preview server.",
+)
+@click.option(
+    "--no-serve",
+    is_flag=True,
+    help="Only write dashboard_data.json and dashboard.html; do not start HTTP.",
+)
+@click.option("--no-open", is_flag=True, help="Do not open a browser when serving.")
+def dashboard_cmd(
+    data_dir: Path,
+    port: int,
+    no_serve: bool,
+    no_open: bool,
+) -> None:
+    """Write dashboard_data.json + static dashboard.html; optionally serve locally."""
+    data_dir = data_dir.resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
     tracker = _tracker()
-    rows = tracker.get_records(limit=500)
+    json_path = data_dir / "dashboard_data.json"
+    html_path = data_dir / "dashboard.html"
+    write_dashboard_data(tracker, str(json_path))
 
-    def rows_html() -> str:
-        parts = [
-            "<table border='1' cellpadding='6' cellspacing='0'>",
-            "<tr><th>Time</th><th>Model</th><th>Project</th><th>In</th><th>Out</th><th>Cost</th><th>Surface</th></tr>",
-        ]
-        for r in rows:
-            parts.append(
-                "<tr>"
-                f"<td>{r.timestamp}</td>"
-                f"<td>{r.model}</td>"
-                f"<td>{r.project}</td>"
-                f"<td>{r.prompt_tokens}</td>"
-                f"<td>{r.completion_tokens}</td>"
-                f"<td>{_fmt_money(r.cost_usd)}</td>"
-                f"<td>{r.surface}</td>"
-                "</tr>"
-            )
-        parts.append("</table>")
-        return "\n".join(parts)
+    ref = importlib.resources.files("pbg_cli").joinpath("dashboard.html")
+    with importlib.resources.as_file(ref) as bundled:
+        shutil.copy2(bundled, html_path)
 
-    page = (
-        "<!DOCTYPE html><html><head>"
-        '<meta charset="utf-8"/><title>pbg dashboard</title></head>'
-        f"<body><h1>Usage (last {len(rows)} records)</h1>{rows_html()}</body></html>"
-    )
+    console.print(f"Wrote [cyan]{json_path}[/cyan] and [cyan]{html_path}[/cyan]")
+
+    if no_serve:
+        console.print("Open dashboard.html via a local server (same folder) so Chart.js can fetch JSON.")
+        return
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            if self.path.startswith("/favicon"):
+            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            if path == "/favicon.ico":
                 self.send_response(404)
                 self.end_headers()
                 return
-            body = page.encode()
+            if path in ("/", "/index.html"):
+                file_path = html_path
+                ctype = "text/html; charset=utf-8"
+            elif path == "/dashboard_data.json":
+                file_path = json_path
+                ctype = "application/json; charset=utf-8"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = file_path.read_bytes()
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
 
@@ -266,11 +293,12 @@ def dashboard_cmd(port: int) -> None:
         import time
 
         time.sleep(0.25)
-        with contextlib.suppress(OSError):
-            webbrowser.open(url)
+        if not no_open:
+            with contextlib.suppress(OSError):
+                webbrowser.open(url)
 
     threading.Thread(target=_open_later, daemon=True).start()
-    console.print(f"Serving dashboard at [link={url}]{url}[/link] (Ctrl+C to stop)")
+    console.print(f"Serving [link={url}]{url}[/link] (Ctrl+C to stop)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
