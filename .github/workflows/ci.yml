@@ -32,7 +32,9 @@ jobs:
       - name: Install Python packages
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e "./core[dev]" -e "./cli" --no-deps -e "./mcp" --no-deps
+          python -m pip install -e "./core[dev]"
+          python -m pip install -e "./cli" --no-deps
+          python -m pip install -e "./mcp" --no-deps
           python -m pip install ruff mypy pytest pytest-cov
 
       - name: Ruff lint
@@ -70,7 +72,9 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e "./core[dev]" -e "./cli" --no-deps -e "./mcp" --no-deps
+          python -m pip install -e "./core[dev]"
+          python -m pip install -e "./cli" --no-deps
+          python -m pip install -e "./mcp" --no-deps
           python -m pip install pytest pytest-cov
 
       - name: Pytest + coverage
@@ -104,7 +108,9 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e "./core[dev]" -e "./cli" --no-deps -e "./mcp" --no-deps
+          python -m pip install -e "./core[dev]"
+          python -m pip install -e "./cli" --no-deps
+          python -m pip install -e "./mcp" --no-deps
 
       - name: Run benchmark
         run: python scripts/benchmark.py --suite estimator --iterations 5
