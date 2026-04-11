@@ -35,6 +35,7 @@ from prompt_budget_guard.packer import ContextPacker as FileContextPacker
 from prompt_budget_guard.tracker import UsageTracker
 
 console = Console()
+err_console = Console(stderr=True)
 
 PBG_DB_ENV: Final[str] = "PBG_DB"
 MODEL_ALIASES: Final[dict[str, str]] = {
@@ -708,6 +709,159 @@ def serve_cmd(port: int) -> None:
             "Install pbg-mcp: pip install -e ./mcp (with prompt-budget-guard installed)."
         ) from None
     serve(host="0.0.0.0", port=port)
+
+
+_WRAP_MARKER_PATH: Final[Path] = Path.home() / ".cache" / "prompt-budget-guard" / ".wrap-first-use"
+
+_FAMILY_MODELS: Final[dict[str, str]] = {
+    "haiku": "claude-haiku-4-5",
+    "sonnet": "claude-sonnet-4-6",
+    "opus": "claude-opus-4-6",
+}
+
+
+def _cheapest_option(token_count: int) -> tuple[str, float, str]:
+    """Return ``(family, cost_usd, model_id)`` for the cheapest Claude family."""
+    from prompt_budget_guard.estimator import get_pricing
+
+    pricing = get_pricing()
+    best_family = "haiku"
+    best_cost = float("inf")
+    best_model = _FAMILY_MODELS["haiku"]
+    for family, model_id in _FAMILY_MODELS.items():
+        costs = pricing.get(family) or pricing.get(model_id)
+        if costs is None:
+            continue
+        cost = (token_count / 1_000_000) * costs["in"]
+        if cost < best_cost:
+            best_cost = cost
+            best_family = family
+            best_model = model_id
+    return best_family, best_cost, best_model
+
+
+def _print_alias_hint() -> None:
+    """Print a shell alias suggestion on first use, then create a marker file."""
+    marker = _WRAP_MARKER_PATH
+    if marker.exists():
+        return
+    err_console.print(
+        Panel.fit(
+            '[cyan]Add to ~/.zshrc:[/cyan]  alias claude=\'pbg wrap -- claude\'',
+            title="[bold]Shell alias suggestion[/bold]",
+            border_style="dim",
+        ),
+    )
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError:
+        pass
+
+
+@main.command(
+    "wrap",
+    context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
+)
+@click.option("--budget", type=int, default=None, help="Hard token budget cap.")
+@click.option(
+    "--model",
+    type=click.Choice(["haiku", "sonnet", "opus"]),
+    default=None,
+    help="Override the model family (default: inferred from claude args).",
+)
+@click.option("--force", is_flag=True, help="Override budget, proceed anyway (logged as forced).")
+@click.argument("claude_args", nargs=-1, type=click.UNPROCESSED)
+def wrap_cmd(
+    budget: int | None,
+    model: str | None,
+    force: bool,
+    claude_args: tuple[str, ...],
+) -> None:
+    """Pre-send budget-aware wrapper for the claude CLI.
+
+    \b
+    Usage:
+      pbg wrap [--budget 8000] [--model sonnet] [--force] \\
+        -- claude -p "prompt" --system-prompt "..."
+      pbg wrap -- claude --resume session_id
+    """
+    from prompt_budget_guard.exceptions import BudgetExceededError
+    from prompt_budget_guard.interceptor import ClaudeInterceptor
+
+    args = list(claude_args)
+    if not args:
+        raise click.UsageError(
+            "Provide claude command after '--'.\n"
+            "Example: pbg wrap -- claude -p \"your prompt\""
+        )
+
+    claude_exe = args[0]
+    pass_args = args[1:]
+
+    if model:
+        fam = _resolve_model(model)
+        model_id = MODEL_IDS[fam]
+        has_model_flag = any(
+            a in ("--model", "-m") or a.startswith("--model=") for a in pass_args
+        )
+        if not has_model_flag:
+            pass_args = ["--model", model_id, *pass_args]
+
+    _print_alias_hint()
+
+    tracker = _tracker()
+    interceptor = ClaudeInterceptor(tracker=tracker, claude_executable=claude_exe)
+
+    try:
+        result = interceptor.wrap_call(
+            pass_args,
+            budget_tokens=budget,
+            stream_stdout=True,
+        )
+    except BudgetExceededError as exc:
+        est = exc.estimate
+        err_console.print(
+            f"[bold red]Budget exceeded:[/bold red] "
+            f"{est.token_count} tokens > {exc.budget} limit. "
+            f"Estimated cost: ${est.cost_usd:.4f}",
+        )
+
+        family, cheap_cost, _mid = _cheapest_option(est.token_count)
+        err_console.print(
+            f"[bold green]Cheapest option:[/bold green] "
+            f"{family.title()} at ${cheap_cost:.4f} ({est.token_count} tokens)",
+        )
+
+        if force:
+            err_console.print(
+                "[yellow]--force active: proceeding anyway.[/yellow]",
+            )
+            result = interceptor.wrap_call(
+                pass_args,
+                budget_tokens=None,
+                stream_stdout=True,
+            )
+            tracker.update_record(
+                tracker.get_records(limit=1)[0].id,
+                metadata={"status": "complete", "interceptor": "claude", "forced": True},
+            )
+        else:
+            raise SystemExit(1) from None
+
+    model_family = "unknown"
+    for fam_name, fam_id in MODEL_IDS.items():
+        if fam_id == result.estimate.model:
+            model_family = fam_name
+            break
+
+    project = os.environ.get("PBG_PROJECT", "default")
+    sys.stderr.write(
+        f"[pbg] ${result.cost_usd:.4f} | "
+        f"{result.estimate.token_count} in + "
+        f"{result.actual_tokens - result.estimate.token_count} out | "
+        f"{model_family} | project: {project}\n"
+    )
 
 
 @main.command("version")
