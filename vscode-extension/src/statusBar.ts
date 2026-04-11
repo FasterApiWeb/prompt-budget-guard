@@ -82,7 +82,8 @@ export class StatusBarController implements vscode.Disposable {
     const cfg = vscode.workspace.getConfiguration("pbg");
     const pbgPath = resolvePbgExecutable(cfg.get<string>("executablePath"));
     const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    const configUsdCap = Number(cfg.get<number>("dailyBudget", 0)) || 0;
+    const rawCap = cfg.get<number>("dailyBudget", 5);
+    const configUsdCap = rawCap > 0 ? Number(rawCap) || 0 : 0;
 
     const res = pbgExecSync(pbgPath, ["report", "--today", "--json"], { cwd });
     let spend = 0;

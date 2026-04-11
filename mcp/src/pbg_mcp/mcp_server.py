@@ -95,7 +95,7 @@ def _log_mcp(
     metadata: dict[str, Any] | None = None,
 ) -> str:
     meta: dict[str, Any] = {"mcp_tool": tool, **(metadata or {})}
-    rid = _get_tracker().record(
+    rid: str = _get_tracker().record(
         model=model,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
@@ -103,7 +103,7 @@ def _log_mcp(
         surface="mcp",
         metadata=meta,
     )
-    return cast(str, rid)
+    return rid
 
 
 def _since_for_period(period: str) -> datetime | None:
