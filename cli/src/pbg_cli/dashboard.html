@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>pbg — Spend dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --card: #171a21;
+      --border: #2a3040;
+      --text: #e8eaed;
+      --muted: #9aa0a6;
+      --accent: #5c9eff;
+      --green: #34a853;
+      --yellow: #fbbc04;
+      --red: #ea4335;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.45;
+    }
+    header {
+      padding: 1rem 1.25rem; border-bottom: 1px solid var(--border);
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem;
+    }
+    h1 { margin: 0; font-size: 1.25rem; font-weight: 600; }
+    .meta { color: var(--muted); font-size: 0.85rem; }
+    main { padding: 1rem; max-width: 1200px; margin: 0 auto; }
+    .cards {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 0.75rem; margin-bottom: 1.25rem;
+    }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1rem;
+    }
+    .card label { display: block; color: var(--muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .card .val { font-size: 1.35rem; font-weight: 600; margin-top: 0.35rem; }
+    section {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1rem; margin-bottom: 1rem;
+    }
+    section h2 { margin: 0 0 0.75rem; font-size: 1rem; font-weight: 600; }
+    .chart-wrap { position: relative; height: 260px; width: 100%; }
+    .chart-wrap.sm { height: 220px; }
+    .grid-2 {
+      display: grid; grid-template-columns: 1fr; gap: 1rem;
+    }
+    @media (min-width: 900px) {
+      .grid-2 { grid-template-columns: 1.2fr 0.8fr; align-items: start; }
+    }
+    .budget-row { margin-bottom: 0.75rem; }
+    .budget-row .lbl { display: flex; justify-content: space-between; font-size: 0.85rem; margin-bottom: 0.25rem; }
+    .bar-bg {
+      height: 10px; border-radius: 6px; background: #2a3040; overflow: hidden;
+    }
+    .bar-fg { height: 100%; border-radius: 6px; transition: width 0.3s; }
+    .bar-fg.ok { background: var(--green); }
+    .bar-fg.warn { background: var(--yellow); }
+    .bar-fg.bad { background: var(--red); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+    th, td { padding: 0.45rem 0.35rem; text-align: left; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 500; }
+    .err {
+      padding: 2rem; text-align: center; color: var(--red);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Prompt Budget Guard</h1>
+    <div class="meta" id="generated">Loading…</div>
+  </header>
+  <main>
+    <div id="load-err" class="err" style="display:none;"></div>
+    <div id="content" style="display:none;">
+      <div class="cards">
+        <div class="card"><label>Today</label><div class="val" id="spend-today">—</div></div>
+        <div class="card"><label>This week</label><div class="val" id="spend-week">—</div></div>
+        <div class="card"><label>This month</label><div class="val" id="spend-month">—</div></div>
+      </div>
+      <section><h2>Burn rate (30-day daily cost by model)</h2><div class="chart-wrap"><canvas id="chart-burn"></canvas></div></section>
+      <div class="grid-2">
+        <section><h2>Surface breakdown</h2><div class="chart-wrap sm"><canvas id="chart-surface"></canvas></div></section>
+        <section><h2>Top projects</h2><div class="chart-wrap sm"><canvas id="chart-projects"></canvas></div></section>
+      </div>
+      <section><h2>Budget status</h2><div id="budgets"></div></section>
+      <section><h2>Recent calls</h2>
+        <div style="overflow-x:auto;">
+          <table><thead><tr>
+            <th>Time</th><th>Model</th><th>In</th><th>Out</th><th>Cost</th><th>Project</th><th>Surface</th>
+          </tr></thead><tbody id="calls-body"></tbody></table>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script>
+    const money = (n) => '$' + Number(n).toFixed(4);
+    const chartDefaults = {
+      color: '#e8eaed',
+      borderColor: '#2a3040',
+      grid: { color: '#2a3040' },
+    };
+    function showErr(msg) {
+      document.getElementById('load-err').textContent = msg;
+      document.getElementById('load-err').style.display = 'block';
+    }
+    async function load() {
+      let data;
+      try {
+        const res = await fetch('./dashboard_data.json', { cache: 'no-store' });
+        if (!res.ok) throw new Error('Could not load dashboard_data.json (' + res.status + '). Open this folder via a local web server (e.g. pbg dashboard --serve).');
+        data = await res.json();
+      } catch (e) {
+        showErr(e.message || String(e));
+        return;
+      }
+      document.getElementById('generated').textContent = 'Updated ' + (data.generated_at || '');
+      document.getElementById('spend-today').textContent = money(data.spend_today_usd || 0);
+      document.getElementById('spend-week').textContent = money(data.spend_week_usd || 0);
+      document.getElementById('spend-month').textContent = money(data.spend_month_usd || 0);
+      document.getElementById('content').style.display = 'block';
+
+      const daily = data.daily_cost_by_model || [];
+      const models = new Set();
+      daily.forEach((row) => {
+        Object.keys(row).forEach((k) => { if (k !== 'date') models.add(k); });
+      });
+      let modelList = Array.from(models).sort();
+      if (!modelList.length) {
+        modelList = ['(no usage yet)'];
+      }
+      const labels = daily.map((r) => r.date);
+      const palette = ['#5c9eff', '#7ee787', '#ff7eb6', '#fdd663', '#c58af9', '#78d9ec'];
+      const datasets = modelList.map((m, i) => ({
+        label: m,
+        data: daily.map((r) => (typeof r[m] === 'number' ? r[m] : 0)),
+        borderColor: palette[i % palette.length],
+        backgroundColor: palette[i % palette.length] + '33',
+        tension: 0.25,
+        fill: false,
+      }));
+      new Chart(document.getElementById('chart-burn'), {
+        type: 'line',
+        data: { labels, datasets },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          plugins: {
+            legend: { labels: { color: chartDefaults.color } },
+            title: {
+              display: modelList.length === 1 && modelList[0] === '(no usage yet)',
+              text: 'No API spend in the last 30 days',
+              color: '#9aa0a6',
+              font: { size: 13 },
+            },
+          },
+          scales: {
+            x: { ticks: { color: chartDefaults.color, maxRotation: 45 }, grid: { color: chartDefaults.grid } },
+            y: { ticks: { color: chartDefaults.color, callback: (v) => '$' + v }, grid: { color: chartDefaults.grid } },
+          },
+        },
+      });
+
+      const surf = data.surface_pct || { '(no data)': 100 };
+      const surfLabels = Object.keys(surf);
+      new Chart(document.getElementById('chart-surface'), {
+        type: 'doughnut',
+        data: {
+          labels: surfLabels,
+          datasets: [{
+            data: surfLabels.map((k) => surf[k]),
+            backgroundColor: ['#5c9eff', '#7ee787', '#ff7eb6', '#fdd663', '#c58af9'],
+          }],
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          plugins: {
+            legend: { position: 'bottom', labels: { color: chartDefaults.color } },
+            title: {
+              display: surfLabels.length === 1 && surfLabels[0] === '(no data)',
+              text: 'No spend by surface this month',
+              color: '#9aa0a6',
+              font: { size: 13 },
+            },
+          },
+        },
+      });
+
+      const proj = (data.project_spend_usd && data.project_spend_usd.length)
+        ? data.project_spend_usd
+        : [{ project: '(no data)', spend_usd: 0 }];
+      new Chart(document.getElementById('chart-projects'), {
+        type: 'bar',
+        data: {
+          labels: proj.map((p) => p.project),
+          datasets: [{
+            label: 'Spend (USD)',
+            data: proj.map((p) => p.spend_usd),
+            backgroundColor: '#5c9effaa',
+            borderColor: '#5c9eff',
+            borderWidth: 1,
+          }],
+        },
+        options: {
+          indexAxis: 'y', responsive: true, maintainAspectRatio: false,
+          plugins: {
+            legend: { display: false },
+            title: {
+              display: proj.length === 1 && proj[0].project === '(no data)',
+              text: 'No project spend this month',
+              color: '#9aa0a6',
+              font: { size: 13 },
+            },
+          },
+          scales: {
+            x: { ticks: { color: chartDefaults.color }, grid: { color: chartDefaults.grid } },
+            y: { ticks: { color: chartDefaults.color }, grid: { display: false } },
+          },
+        },
+      });
+
+      const budDiv = document.getElementById('budgets');
+      const budgets = data.budget_status || [];
+      if (!budgets.length) {
+        budDiv.innerHTML = '<p style="color:#9aa0a6;margin:0;">No budgets configured. Use <code>pbg budget set --daily …</code></p>';
+      } else {
+        budgets.forEach((b) => {
+          const pct = Math.min(100, b.pct || 0);
+          const cls = b.over_80 ? 'bad' : (pct >= 50 ? 'warn' : 'ok');
+          const row = document.createElement('div');
+          row.className = 'budget-row';
+          row.innerHTML = '<div class="lbl"><span>' + b.project + ' <span style="color:#9aa0a6">(' + b.period + ')</span></span><span>' + (b.used_tokens || 0) + ' / ' + (b.limit_tokens || 0) + ' tok</span></div>' +
+            '<div class="bar-bg"><div class="bar-fg ' + cls + '" style="width:' + pct + '%"></div></div>';
+          budDiv.appendChild(row);
+        });
+      }
+
+      const tb = document.getElementById('calls-body');
+      const calls = data.recent_calls || [];
+      if (!calls.length) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = '<td colspan="7" style="color:#9aa0a6;">No recorded calls yet.</td>';
+        tb.appendChild(tr);
+      } else {
+        calls.forEach((c) => {
+          const tr = document.createElement('tr');
+          tr.innerHTML = '<td>' + c.timestamp + '</td><td>' + c.model + '</td><td>' + c.tokens_in + '</td><td>' + c.tokens_out + '</td><td>' + money(c.cost_usd) + '</td><td>' + c.project + '</td><td>' + c.surface + '</td>';
+          tb.appendChild(tr);
+        });
+      }
+    }
+    load();
+  </script>
+</body>
+</html>

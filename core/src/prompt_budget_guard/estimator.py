@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.resources
 import json
 import logging
+import sys
 import tomllib
 import urllib.error
 import urllib.request
@@ -81,15 +82,20 @@ def _normalize_model_costs(row: dict[str, Any]) -> dict[str, float]:
 
 def _load_pricing_config() -> tuple[dict[str, dict[str, float]], dict[str, int]]:
     """Load ``pricing.toml``: per-model costs and optional ``context_window``."""
-    # Wheel / installed: bundled next to the package. Editable dev: ``core/pricing.toml``.
-    repo_toml = Path(__file__).resolve().parents[2] / "pricing.toml"
-    if repo_toml.is_file():
-        with repo_toml.open("rb") as fh:
-            data: dict[str, Any] = tomllib.load(fh)
-    else:
+    # PyInstaller / wheel: bundled under ``prompt_budget_guard``. Editable: ``core/pricing.toml``.
+    if getattr(sys, "frozen", False):
         ref = importlib.resources.files("prompt_budget_guard").joinpath("pricing.toml")
         with importlib.resources.as_file(ref) as path, open(path, "rb") as fh:
-            data = tomllib.load(fh)
+            data: dict[str, Any] = tomllib.load(fh)
+    else:
+        repo_toml = Path(__file__).resolve().parents[2] / "pricing.toml"
+        if repo_toml.is_file():
+            with repo_toml.open("rb") as fh:
+                data = tomllib.load(fh)
+        else:
+            ref = importlib.resources.files("prompt_budget_guard").joinpath("pricing.toml")
+            with importlib.resources.as_file(ref) as path, open(path, "rb") as fh:
+                data = tomllib.load(fh)
     models = data.get("models")
     if not isinstance(models, dict):
         msg = "pricing.toml must contain a [models] table"
