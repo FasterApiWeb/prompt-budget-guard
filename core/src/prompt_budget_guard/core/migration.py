@@ -51,7 +51,8 @@ TARGET_VERSION: int = max(v for v, _ in MIGRATIONS)
 
 def get_version(conn: sqlite3.Connection) -> int:
     """Return the ``PRAGMA user_version`` value of *conn*."""
-    return conn.execute("PRAGMA user_version").fetchone()[0]
+    row = conn.execute("PRAGMA user_version").fetchone()
+    return int(row[0]) if row is not None else 0
 
 
 def set_version(conn: sqlite3.Connection, version: int) -> None:
@@ -110,7 +111,7 @@ def migrate(conn: sqlite3.Connection, target: int = TARGET_VERSION) -> None:
 
         logger.info("Applying migration v%d → v%d …", current, version)
         try:
-            conn.executescript(sql)   # implicit COMMIT + runs all DDL
+            conn.executescript(sql)  # implicit COMMIT + runs all DDL
             set_version(conn, version)
             logger.info("Migration to v%d complete.", version)
             current = version

@@ -11,7 +11,6 @@ from prompt_budget_guard.compressor import (
 )
 from prompt_budget_guard.estimator import TokenEstimator
 
-
 LONG_TEXT = " ".join(["This is a sentence with several words in it."] * 200)
 SHORT_TEXT = "Hello, world!"
 
@@ -164,17 +163,22 @@ class TestContextCompressor:
     # ------------------------------------------------------------------
 
     def test_strip_comments_removes_python_comments(self) -> None:
-        code = "\n".join([
-            "# This is a comment",
-            "x = 1  # inline comment",
-            "def foo():",
-            "    # body comment",
-            "    return x",
-        ] * 100)
+        code = "\n".join(
+            [
+                "# This is a comment",
+                "x = 1  # inline comment",
+                "def foo():",
+                "    # body comment",
+                "    return x",
+            ]
+            * 100
+        )
         compressor = make_compressor(10_000, CompressionStrategy.STRIP_COMMENTS)
         result = compressor.compress(code)
         # Standalone comment lines should be gone
-        lines = [l for l in result.compressed_text.splitlines() if l.strip().startswith("#")]
+        lines = [
+            line for line in result.compressed_text.splitlines() if line.strip().startswith("#")
+        ]
         assert len(lines) == 0
 
     def test_strip_comments_removes_cpp_comments(self) -> None:
@@ -189,9 +193,7 @@ class TestContextCompressor:
 
     def test_sentence_trim_fits_in_target(self, estimator: TokenEstimator) -> None:
         target = 30
-        text = " ".join(
-            ["Short sentence here."] * 50
-        )
+        text = " ".join(["Short sentence here."] * 50)
         compressor = make_compressor(target, CompressionStrategy.SENTENCE_TRIM)
         result = compressor.compress(text)
         assert estimator.count_tokens(result.compressed_text) <= target + 5

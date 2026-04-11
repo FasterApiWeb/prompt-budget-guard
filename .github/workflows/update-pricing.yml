@@ -1,0 +1,43 @@
+name: Update pricing from Anthropic
+
+on:
+  schedule:
+    - cron: "15 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  scrape-and-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Scrape Anthropic pricing and update TOML
+        run: |
+          set -euo pipefail
+          python scripts/update_pricing.py --write
+          git diff --stat core/pricing.toml || true
+
+      - name: Create pull request if pricing changed
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          commit-message: "chore(pricing): sync Anthropic API rates"
+          title: "chore(pricing): sync Anthropic API rates"
+          body: |
+            Automated weekly run of `scripts/update_pricing.py` against
+            https://www.anthropic.com/pricing .
+
+            Please verify `core/pricing.toml` matches Anthropic's published API
+            rates before merging.
+          branch: automated/pricing-update
+          delete-branch: true
+          add-paths: |
+            core/pricing.toml
