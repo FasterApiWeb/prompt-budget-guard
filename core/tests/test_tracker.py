@@ -51,9 +51,7 @@ class TestUsageTracker:
     # ------------------------------------------------------------------
 
     def test_record_returns_uuid(self, tracker: UsageTracker) -> None:
-        record_id = tracker.record(
-            model="gpt-4o", prompt_tokens=100, completion_tokens=50
-        )
+        record_id = tracker.record(model="gpt-4o", prompt_tokens=100, completion_tokens=50)
         assert isinstance(record_id, str)
         assert len(record_id) == 36  # UUID4 format
 
@@ -153,12 +151,8 @@ class TestUsageTracker:
     def test_summarize_since_filter(self, tracker: UsageTracker) -> None:
         old_ts = datetime.datetime(2023, 1, 1)
         new_ts = datetime.datetime(2025, 6, 1)
-        tracker.record(
-            model="gpt-4o", prompt_tokens=10, completion_tokens=5, timestamp=old_ts
-        )
-        tracker.record(
-            model="gpt-4o", prompt_tokens=20, completion_tokens=10, timestamp=new_ts
-        )
+        tracker.record(model="gpt-4o", prompt_tokens=10, completion_tokens=5, timestamp=old_ts)
+        tracker.record(model="gpt-4o", prompt_tokens=20, completion_tokens=10, timestamp=new_ts)
         summary = tracker.summarize(since=datetime.datetime(2025, 1, 1))
         assert summary.total_records == 1
 
@@ -220,9 +214,8 @@ class TestUsageTracker:
             tracker.record(model="gpt-4o", prompt_tokens=100, completion_tokens=50)
 
     def test_budget_guard_raises_when_exceeded(self, tracker: UsageTracker) -> None:
-        with pytest.raises(BudgetExceededError):
-            with tracker.budget_guard(max_tokens=5):
-                tracker.record(model="gpt-4o", prompt_tokens=100, completion_tokens=50)
+        with pytest.raises(BudgetExceededError), tracker.budget_guard(max_tokens=5):
+            tracker.record(model="gpt-4o", prompt_tokens=100, completion_tokens=50)
 
     def test_budget_guard_yields_summary(self, tracker: UsageTracker) -> None:
         with tracker.budget_guard(max_tokens=1_000_000) as summary:

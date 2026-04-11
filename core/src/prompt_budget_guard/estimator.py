@@ -15,19 +15,20 @@ import tomllib
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import tiktoken
 
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Context window sizes (tokens)
+# Context window sizes (tokens) — defaults; overridden by ``pricing.toml``
 # ---------------------------------------------------------------------------
 
-CONTEXT_WINDOWS: dict[str, int] = {
+_DEFAULT_CONTEXT_WINDOWS: dict[str, int] = {
     "claude-haiku-4-5-20251001": 200_000,
     "claude-3-5-haiku-20241022": 200_000,
     "claude-3-haiku-20240307": 200_000,
@@ -46,40 +47,89 @@ CONTEXT_WINDOWS: dict[str, int] = {
     "o1-mini": 128_000,
 }
 
+CONTEXT_WINDOWS: dict[str, int]
+
+
+def _encoding_name_for_model(model: str) -> str:
+    lower = model.lower()
+    if "gpt-4o" in lower or "gpt-3.5" in lower or "o1" in lower:
+        try:
+            tiktoken.encoding_for_model(model)
+            return tiktoken.encoding_for_model(model).name
+        except KeyError:
+            return "o200k_base"
+    return "cl100k_base"
+
+
 # ---------------------------------------------------------------------------
-# TOML-backed base pricing
+# TOML-backed base pricing (``core/pricing.toml``, force-included in the wheel)
 # ---------------------------------------------------------------------------
 
 
-def _load_toml_pricing() -> dict[str, dict[str, float]]:
-    """Load the base pricing table from the ``pricing.toml`` file bundled with
-    the package.
+def _normalize_model_costs(row: dict[str, Any]) -> dict[str, float]:
+    """Return ``{"in": usd_per_1m, "out": usd_per_1m}`` from a TOML model table."""
+    if "input_per_1m" in row and "output_per_1m" in row:
+        return {
+            "in": float(row["input_per_1m"]),
+            "out": float(row["output_per_1m"]),
+        }
+    if "in" in row and "out" in row:
+        return {"in": float(row["in"]), "out": float(row["out"])}
+    msg = "Model pricing row must have input_per_1m/output_per_1m or in/out"
+    raise ValueError(msg)
 
-    Returns:
-        Dict mapping model family name to ``{"in": float, "out": float}`` where
-        all values are USD per 1 million tokens.
-    """
-    ref = importlib.resources.files("prompt_budget_guard").joinpath("pricing.toml")
-    with importlib.resources.as_file(ref) as path:
-        with open(path, "rb") as fh:
+
+def _load_pricing_config() -> tuple[dict[str, dict[str, float]], dict[str, int]]:
+    """Load ``pricing.toml``: per-model costs and optional ``context_window``."""
+    # Wheel / installed: bundled next to the package. Editable dev: ``core/pricing.toml``.
+    repo_toml = Path(__file__).resolve().parents[2] / "pricing.toml"
+    if repo_toml.is_file():
+        with repo_toml.open("rb") as fh:
             data: dict[str, Any] = tomllib.load(fh)
-    return {name: dict(costs) for name, costs in data["models"].items()}
+    else:
+        ref = importlib.resources.files("prompt_budget_guard").joinpath("pricing.toml")
+        with importlib.resources.as_file(ref) as path, open(path, "rb") as fh:
+            data = tomllib.load(fh)
+    models = data.get("models")
+    if not isinstance(models, dict):
+        msg = "pricing.toml must contain a [models] table"
+        raise ValueError(msg)
+    costs: dict[str, dict[str, float]] = {}
+    windows: dict[str, int] = {}
+    for name, raw in models.items():
+        if not isinstance(raw, dict):
+            continue
+        row = dict(raw)
+        cw = row.pop("context_window", None)
+        if cw is not None:
+            windows[str(name)] = int(cw)
+        if not row:
+            continue
+        costs[str(name)] = _normalize_model_costs(row)
+    return costs, windows
 
 
-#: Base pricing loaded from the bundled TOML file at module import time.
-PRICING: dict[str, dict[str, float]] = _load_toml_pricing()
+def _build_context_windows(toml_windows: dict[str, int]) -> dict[str, int]:
+    merged = dict(_DEFAULT_CONTEXT_WINDOWS)
+    merged.update(toml_windows)
+    return merged
+
+
+_PRICING_LOAD = _load_pricing_config()
+PRICING: dict[str, dict[str, float]] = _PRICING_LOAD[0]
+CONTEXT_WINDOWS = _build_context_windows(_PRICING_LOAD[1])
+
+#: Alias for callers that expect the older ``CONTEXT_LIMITS`` name.
+CONTEXT_LIMITS: dict[str, int] = CONTEXT_WINDOWS
 
 # ---------------------------------------------------------------------------
 # Live pricing cache constants
 # ---------------------------------------------------------------------------
 
-_PRICING_CACHE_PATH: Path = (
-    Path.home() / ".cache" / "prompt-budget-guard" / "pricing.json"
-)
+_PRICING_CACHE_PATH: Path = Path.home() / ".cache" / "prompt-budget-guard" / "pricing.json"
 _PRICING_TTL: timedelta = timedelta(days=2)
 _LITELLM_PRICING_URL: str = (
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/"
-    "model_prices_and_context_window.json"
+    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 )
 
 # ---------------------------------------------------------------------------
@@ -117,8 +167,8 @@ def _is_stale(cache: dict[str, Any]) -> bool:
     try:
         updated_at = datetime.fromisoformat(cache["updated_at"])
         if updated_at.tzinfo is None:
-            updated_at = updated_at.replace(tzinfo=timezone.utc)
-        return datetime.now(tz=timezone.utc) - updated_at > _PRICING_TTL
+            updated_at = updated_at.replace(tzinfo=UTC)
+        return datetime.now(tz=UTC) - updated_at > _PRICING_TTL
     except (KeyError, ValueError):
         return True
 
@@ -144,19 +194,19 @@ def _parse_litellm_pricing(raw: dict[str, Any]) -> dict[str, dict[str, float]]:
         if not model_name.startswith("claude"):
             continue
         in_m = float(attrs["input_cost_per_token"]) * 1_000_000
-        out_m = (
-            float(attrs.get("output_cost_per_token", attrs["input_cost_per_token"]))
-            * 1_000_000
-        )
+        out_raw = attrs.get("output_cost_per_token")
+        out_src = out_raw if out_raw is not None else attrs["input_cost_per_token"]
+        out_m = float(out_src) * 1_000_000
         pricing[model_name] = {"in": round(in_m, 4), "out": round(out_m, 4)}
 
     family_latest: dict[str, str] = {}
     for model_name in pricing:
         lower = model_name.lower()
         for family in ("haiku", "sonnet", "opus"):
-            if family in lower:
-                if family not in family_latest or model_name > family_latest[family]:
-                    family_latest[family] = model_name
+            if family in lower and (
+                family not in family_latest or model_name > family_latest[family]
+            ):
+                family_latest[family] = model_name
 
     result: dict[str, dict[str, float]] = {}
     for family, latest_name in family_latest.items():
@@ -188,7 +238,7 @@ def refresh_pricing(*, force: bool = False) -> dict[str, dict[str, float]]:
     if not force:
         cache = _load_pricing_cache()
         if cache is not None and not _is_stale(cache):
-            return cache["pricing"]  # type: ignore[return-value]
+            return cast(dict[str, dict[str, float]], cache["pricing"])
 
     logger.info("Fetching latest pricing from %s", _LITELLM_PRICING_URL)
     try:
@@ -205,25 +255,21 @@ def refresh_pricing(*, force: bool = False) -> dict[str, dict[str, float]]:
 
         _PRICING_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
         cache_data: dict[str, Any] = {
-            "updated_at": datetime.now(tz=timezone.utc).isoformat(),
+            "updated_at": datetime.now(tz=UTC).isoformat(),
             "source": _LITELLM_PRICING_URL,
             "pricing": pricing,
         }
         with _PRICING_CACHE_PATH.open("w") as fh:
             json.dump(cache_data, fh, indent=2)
 
-        logger.info(
-            "Pricing cache updated (%d models) at %s", len(pricing), _PRICING_CACHE_PATH
-        )
+        logger.info("Pricing cache updated (%d models) at %s", len(pricing), _PRICING_CACHE_PATH)
         return pricing
 
     except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
-        logger.warning(
-            "Pricing fetch failed (%s). Falling back to cached/TOML data.", exc
-        )
+        logger.warning("Pricing fetch failed (%s). Falling back to cached/TOML data.", exc)
         cache = _load_pricing_cache()
         if cache is not None:
-            return cache["pricing"]  # type: ignore[return-value]
+            return cast(dict[str, dict[str, float]], cache["pricing"])
         return dict(PRICING)
 
 
@@ -239,7 +285,10 @@ def get_pricing() -> dict[str, dict[str, float]]:
     cache = _load_pricing_cache()
     if cache is None or _is_stale(cache):
         return refresh_pricing()
-    return cache["pricing"]  # type: ignore[return-value]
+    merged: dict[str, dict[str, float]] = dict(cast(dict[str, dict[str, float]], cache["pricing"]))
+    for name, costs in PRICING.items():
+        merged.setdefault(name, costs)
+    return merged
 
 
 # ---------------------------------------------------------------------------
@@ -254,38 +303,49 @@ _WARNING_THRESHOLDS: tuple[tuple[float, str], ...] = (
 )
 
 # ---------------------------------------------------------------------------
-# EstimateResult
+# EstimationResult
 # ---------------------------------------------------------------------------
 
 
 @dataclass
-class EstimateResult:
-    """The result of a single token-count and cost estimation."""
+class EstimationResult:
+    """Token-count and cost estimate for a prompt (and optional message context)."""
 
-    tokens_in: int
-    """Total input tokens counted from the prompt plus any context messages."""
-
-    tokens_out_est: int
-    """Heuristic estimate of output tokens (default: 20 % of *tokens_in*)."""
-
-    cost_usd: float
-    """Estimated combined input+output cost in USD at the model's current rates."""
-
-    window_pct: float
-    """Percentage of the model's context window consumed by *tokens_in* (0–100)."""
-
+    token_count: int
+    character_count: int
     model: str
-    """The model identifier used for the estimate."""
-
+    encoding_name: str
+    context_limit: int | None
+    cost_usd: float
+    tokens_out_est: int
+    window_pct: float
     warning_level: str
-    """Severity level based on context-window utilisation.
 
-    One of:
+    @property
+    def remaining_tokens(self) -> int | None:
+        if self.context_limit is None:
+            return None
+        return self.context_limit - self.token_count
 
-    * ``"ok"``       – *window_pct* < 70 %
-    * ``"warn"``     – 70 % ≤ *window_pct* < 90 %
-    * ``"critical"`` – *window_pct* ≥ 90 %
-    """
+    @property
+    def utilization_pct(self) -> float | None:
+        if self.context_limit is None or self.context_limit == 0:
+            return None
+        return self.token_count / self.context_limit
+
+    @property
+    def tokens_per_char(self) -> float:
+        if self.character_count == 0:
+            return 0.0
+        return self.token_count / self.character_count
+
+    @property
+    def tokens_in(self) -> int:
+        return self.token_count
+
+
+# Backward-compatible alias
+EstimateResult = EstimationResult
 
 
 # ---------------------------------------------------------------------------
@@ -301,12 +361,11 @@ class TokenEstimator:
 
     Example::
 
-        estimator = TokenEstimator()
-        result = estimator.estimate(
-            "Summarise this document…",
-            model="claude-sonnet-4-6",
+        estimator = TokenEstimator(model="claude-sonnet-4-6")
+        result = estimator.estimate("Summarise this document…")
+        print(
+            f"{result.token_count} tokens | ${result.cost_usd:.6f} | {result.warning_level}"
         )
-        print(f"{result.tokens_in} tokens | ${result.cost_usd:.6f} | {result.warning_level}")
 
         all_models = estimator.compare_all_models("Hello, world!")
         for name, r in all_models.items():
@@ -316,60 +375,58 @@ class TokenEstimator:
     def __init__(
         self,
         *,
-        encoding: str = "cl100k_base",
+        model: str = "claude-sonnet-4-6",
+        encoding: str | None = None,
         output_ratio: float = 0.20,
     ) -> None:
         """
         Args:
-            encoding: The tiktoken encoding used for token counting.
-                ``cl100k_base`` is a good approximation for Claude and GPT-4 models.
-            output_ratio: Fraction of *tokens_in* used to produce
-                :attr:`~EstimateResult.tokens_out_est`.  Defaults to ``0.20``
-                (20 % of input).
+            model: Default model identifier for :meth:`estimate` when *model*
+                is omitted.
+            encoding: Tiktoken encoding name.  When ``None``, a reasonable default
+                is chosen from *model*.
+            output_ratio: Fraction of input tokens used for *tokens_out_est* in
+                cost calculations.
         """
-        self._enc: tiktoken.Encoding = tiktoken.get_encoding(encoding)
+        self.model = model
+        enc_name = encoding or _encoding_name_for_model(model)
+        self._enc: tiktoken.Encoding = tiktoken.get_encoding(enc_name)
+        self._encoding_name = enc_name
         self.output_ratio = output_ratio
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
+    @staticmethod
+    @lru_cache(maxsize=32)
+    def _load_encoding(model: str) -> tiktoken.Encoding:
+        return tiktoken.get_encoding(_encoding_name_for_model(model))
 
-    def estimate(
+    def _estimate_core(
         self,
         prompt: str,
         model: str,
+        *,
         context_messages: list[dict[str, str]] | None = None,
-    ) -> EstimateResult:
-        """Estimate the token count and input+output cost for *prompt* on *model*.
-
-        Args:
-            prompt: The raw prompt text to analyse.
-            model: A full model identifier (e.g. ``"claude-sonnet-4-6"``) or a
-                family alias (``"sonnet"``, ``"haiku"``, ``"opus"``).
-            context_messages: Optional list of prior conversation messages in the
-                format ``[{"role": "user", "content": "…"}]``.  Each message's
-                ``role`` and ``content`` tokens are added to *tokens_in* along
-                with a 4-token per-message overhead for role framing.
-
-        Returns:
-            :class:`EstimateResult` with token counts, estimated cost in USD,
-            context-window utilisation, and a warning level.
-        """
+    ) -> EstimationResult:
         tokens_in = len(self._enc.encode(prompt))
 
         if context_messages:
             for msg in context_messages:
-                tokens_in += len(self._enc.encode(msg.get("content", "")))
-                tokens_in += len(self._enc.encode(msg.get("role", "")))
+                tokens_in += len(self._enc.encode(str(msg.get("content", ""))))
+                tokens_in += len(self._enc.encode(str(msg.get("role", ""))))
                 tokens_in += 4  # per-message framing overhead
+
+        if context_messages:
+            char_count = len(prompt) + sum(
+                len(str(m.get("content", ""))) for m in context_messages
+            )
+        else:
+            char_count = len(prompt)
 
         tokens_out_est = max(1, int(tokens_in * self.output_ratio))
 
         pricing = get_pricing()
         costs = self._resolve_costs(model, pricing)
         cost_usd = round(
-            (tokens_in / 1_000_000) * costs["in"]
-            + (tokens_out_est / 1_000_000) * costs["out"],
+            (tokens_in / 1_000_000) * costs["in"] + (tokens_out_est / 1_000_000) * costs["out"],
             8,
         )
 
@@ -382,16 +439,88 @@ class TokenEstimator:
                 warning_level = level
                 break
 
-        return EstimateResult(
-            tokens_in=tokens_in,
-            tokens_out_est=tokens_out_est,
-            cost_usd=cost_usd,
-            window_pct=window_pct,
+        ctx_limit = CONTEXT_WINDOWS.get(model)
+
+        return EstimationResult(
+            token_count=tokens_in,
+            character_count=char_count,
             model=model,
+            encoding_name=self._encoding_name,
+            context_limit=ctx_limit,
+            cost_usd=cost_usd,
+            tokens_out_est=tokens_out_est,
+            window_pct=window_pct,
             warning_level=warning_level,
         )
 
-    def compare_all_models(self, prompt: str) -> dict[str, EstimateResult]:
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def estimate(
+        self,
+        prompt: str,
+        model: str | None = None,
+        context_messages: list[dict[str, str]] | None = None,
+    ) -> EstimationResult:
+        """Estimate token count and cost for *prompt* (optional *context_messages*)."""
+        m = model or self.model
+        return self._estimate_core(prompt, m, context_messages=context_messages)
+
+    def estimate_messages(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str | None = None,
+        include_reply_priming: bool = True,
+    ) -> EstimationResult:
+        """Estimate tokens for chat *messages* (role + content + overhead each)."""
+        m = model or self.model
+        tokens_in = 0
+        for msg in messages:
+            tokens_in += len(self._enc.encode(str(msg.get("content", ""))))
+            tokens_in += len(self._enc.encode(str(msg.get("role", ""))))
+            tokens_in += 4
+        if include_reply_priming:
+            tokens_in += 3
+
+        char_count = sum(
+            len(str(msg.get("content", ""))) + len(str(msg.get("role", ""))) for msg in messages
+        )
+
+        tokens_out_est = max(1, int(tokens_in * self.output_ratio))
+
+        pricing = get_pricing()
+        costs = self._resolve_costs(m, pricing)
+        cost_usd = round(
+            (tokens_in / 1_000_000) * costs["in"] + (tokens_out_est / 1_000_000) * costs["out"],
+            8,
+        )
+
+        window = CONTEXT_WINDOWS.get(m) or self._infer_window(m)
+        window_pct = round(tokens_in / window * 100, 4) if window else 0.0
+
+        warning_level = "ok"
+        for threshold, level in _WARNING_THRESHOLDS:
+            if window_pct >= threshold:
+                warning_level = level
+                break
+
+        ctx_limit = CONTEXT_WINDOWS.get(m)
+
+        return EstimationResult(
+            token_count=tokens_in,
+            character_count=char_count,
+            model=m,
+            encoding_name=self._encoding_name,
+            context_limit=ctx_limit,
+            cost_usd=cost_usd,
+            tokens_out_est=tokens_out_est,
+            window_pct=window_pct,
+            warning_level=warning_level,
+        )
+
+    def compare_all_models(self, prompt: str) -> dict[str, EstimationResult]:
         """Compare token count, cost, and window usage across all known models.
 
         Runs :meth:`estimate` for every model present in the current pricing
@@ -402,19 +531,33 @@ class TokenEstimator:
             prompt: The prompt text to compare across models.
 
         Returns:
-            Dict mapping each model/family name to its :class:`EstimateResult`.
+            Dict mapping each model/family name to its :class:`EstimationResult`.
             Models whose pricing cannot be resolved are silently skipped.
         """
         pricing = get_pricing()
-        results: dict[str, EstimateResult] = {}
+        results: dict[str, EstimationResult] = {}
         for model_name in pricing:
             try:
                 results[model_name] = self.estimate(prompt, model_name)
             except Exception as exc:
-                logger.debug(
-                    "Skipping model %r in compare_all_models: %s", model_name, exc
-                )
+                logger.debug("Skipping model %r in compare_all_models: %s", model_name, exc)
         return results
+
+    def truncate_to_token_limit(self, text: str, max_tokens: int) -> str:
+        """Return *text* truncated at a token boundary to at most *max_tokens*."""
+        tokens = self._enc.encode(text)
+        if len(tokens) <= max_tokens:
+            return text
+        return self._enc.decode(tokens[:max_tokens])
+
+    def fits_in_context(self, text: str, *, reserve_tokens: int = 0) -> bool:
+        """Return True if *text* fits in context with *reserve_tokens* reserved."""
+        limit = CONTEXT_WINDOWS.get(self.model)
+        if limit is None:
+            msg = f"Context limit not known for model {self.model!r}"
+            raise ValueError(msg)
+        # Strict: prompt + reserved must stay *below* the window (matches common guard semantics).
+        return self.count_tokens(text) + reserve_tokens < limit
 
     def count_tokens(self, text: str) -> int:
         """Return the raw token count for *text* without any cost calculation.
@@ -505,7 +648,7 @@ def pricing_cli() -> None:
             print(f"{name:<45} {in_c:>12.4f} {out_c:>13.4f}")
         sys.exit(0)
     except Exception as exc:
-        print(f"ERROR: pricing fetch failed – {exc}", file=sys.stderr)
+        print(f"ERROR: pricing fetch failed - {exc}", file=sys.stderr)
         sys.exit(1)
 
 

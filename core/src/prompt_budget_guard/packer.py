@@ -1,4 +1,4 @@
-"""Context packing – relevance-score source files and pack them into a token budget.
+"""Context packing - relevance-score source files and pack them into a token budget.
 
 Files are read from disk, scored against a natural-language query using a
 BM25-inspired term-frequency model, then greedily selected in relevance order
@@ -12,10 +12,15 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
+from typing import Any, Generic, TypeVar, cast
 
 from prompt_budget_guard.estimator import TokenEstimator
+
+TItem = TypeVar("TItem")
 
 logger = logging.getLogger(__name__)
 
@@ -23,8 +28,8 @@ logger = logging.getLogger(__name__)
 # BM25 constants (Okapi BM25)
 # ---------------------------------------------------------------------------
 
-_BM25_K1: float = 1.5   # term-frequency saturation
-_BM25_B: float = 0.75   # length normalisation factor
+_BM25_K1: float = 1.5  # term-frequency saturation
+_BM25_B: float = 0.75  # length normalisation factor
 
 # Tree-sitter language registry: extension → language name
 _TS_LANGUAGE_MAP: dict[str, str] = {
@@ -64,11 +69,11 @@ class PackResult:
 
     savings_pct: float
     """Percentage of total available file-content tokens that were not included
-    (0–100).  Higher values indicate more aggressive pruning."""
+    (0-100).  Higher values indicate more aggressive pruning."""
 
     @property
     def utilization_pct(self) -> float:
-        """Fraction of total available content that was included (0–100).
+        """Fraction of total available content that was included (0-100).
 
         Computed as ``100 - savings_pct``.
         """
@@ -163,27 +168,23 @@ class ContextPacker:
             doc_len = max(1, len(self._tokenize(content)))
             doc_data.append((path, tf, doc_len))
 
-        N = len(doc_data)
+        n_docs = len(doc_data)
         df: dict[str, int] = {}
         for _, tf, _ in doc_data:
             for term in query_terms:
                 if tf.get(term, 0) > 0:
                     df[term] = df.get(term, 0) + 1
 
-        avg_dl = sum(dl for _, _, dl in doc_data) / max(1, N)
+        avg_dl = sum(dl for _, _, dl in doc_data) / max(1, n_docs)
 
         results: list[tuple[Path, float]] = []
         for path, tf, doc_len in doc_data:
             score = 0.0
             for term in query_terms:
-                idf = math.log(
-                    (N - df.get(term, 0) + 0.5) / (df.get(term, 0) + 0.5) + 1
-                )
+                idf = math.log((n_docs - df.get(term, 0) + 0.5) / (df.get(term, 0) + 0.5) + 1)
                 freq = tf.get(term, 0)
                 numerator = freq * (_BM25_K1 + 1)
-                denominator = freq + _BM25_K1 * (
-                    1 - _BM25_B + _BM25_B * doc_len / avg_dl
-                )
+                denominator = freq + _BM25_K1 * (1 - _BM25_B + _BM25_B * doc_len / avg_dl)
                 score += idf * (numerator / max(denominator, 1e-9))
 
             # Filename path bonus
@@ -254,9 +255,7 @@ class ContextPacker:
 
         dropped_tokens = total_all_tokens - used_tokens
         savings_pct = (
-            round(dropped_tokens / total_all_tokens * 100, 2)
-            if total_all_tokens > 0
-            else 0.0
+            round(dropped_tokens / total_all_tokens * 100, 2) if total_all_tokens > 0 else 0.0
         )
 
         return PackResult(
@@ -288,9 +287,7 @@ class ContextPacker:
             if not path.exists() or not path.is_file():
                 return "", []
             if path.stat().st_size > self.max_file_bytes:
-                logger.debug(
-                    "Skipping %s: exceeds max_file_bytes (%d)", path, self.max_file_bytes
-                )
+                logger.debug("Skipping %s: exceeds max_file_bytes (%d)", path, self.max_file_bytes)
                 return "", []
             content = path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
@@ -315,38 +312,7 @@ class ContextPacker:
             List of lowercase symbol name strings.
         """
         ext = path.suffix.lower()
-
-        try:
-            import tree_sitter  # noqa: F401
-            from tree_sitter_languages import get_parser  # type: ignore[import]
-
-            lang_name = _TS_LANGUAGE_MAP.get(ext)
-            if lang_name is None:
-                raise ValueError("unsupported extension")
-
-            parser = get_parser(lang_name)
-            tree = parser.parse(content.encode())
-            symbols: list[str] = []
-
-            def _visit(node: object) -> None:  # type: ignore[type-arg]
-                n = node  # type: ignore[assignment]
-                if n.type in (  # type: ignore[union-attr]
-                    "identifier",
-                    "function_definition",
-                    "class_definition",
-                    "method_definition",
-                ):
-                    text = n.text.decode() if hasattr(n, "text") else ""  # type: ignore[union-attr]
-                    if text:
-                        symbols.append(text.lower())
-                for child in n.children:  # type: ignore[union-attr]
-                    _visit(child)
-
-            _visit(tree.walk().node)
-            return symbols
-
-        except Exception:
-            pass
+        _ = ext  # reserved for future tree-sitter symbol extraction
 
         # Regex fallback: extract Python/JS/Go-style function and class names
         identifiers: list[str] = []
@@ -396,3 +362,158 @@ class ContextPacker:
         for sym in symbols:
             tf[sym] = tf.get(sym, 0) + int(self.symbol_weight)
         return tf
+
+
+# ---------------------------------------------------------------------------
+# Token-budget packing for plain strings and chat messages (legacy API)
+# ---------------------------------------------------------------------------
+
+
+class PackingStrategy(StrEnum):
+    GREEDY = "greedy"
+    SMALLEST_FIRST = "smallest_first"
+    PRIORITY = "priority"
+    ROUND_ROBIN = "round_robin"
+
+
+@dataclass
+class PackedContext(Generic[TItem]):
+    """Result of packing heterogeneous items into a token budget."""
+
+    included: list[TItem]
+    excluded: list[TItem]
+    total_tokens: int
+    budget_tokens: int
+
+    @property
+    def overflow_tokens(self) -> int:
+        return max(0, self.total_tokens - self.budget_tokens)
+
+    @property
+    def utilization_pct(self) -> float:
+        if self.budget_tokens == 0:
+            return 0.0
+        return round(self.total_tokens / self.budget_tokens * 100, 2)
+
+    @property
+    def is_over_budget(self) -> bool:
+        return self.total_tokens > self.budget_tokens
+
+
+class TokenBudgetPacker(Generic[TItem]):
+    """Pack strings or chat messages into a fixed token budget (MCP / CLI helper)."""
+
+    def __init__(
+        self,
+        *,
+        model: str = "gpt-4o",
+        budget: int,
+        strategy: PackingStrategy = PackingStrategy.GREEDY,
+        overhead_tokens: int = 0,
+    ) -> None:
+        self.model = model
+        self.budget = budget
+        self.strategy = strategy
+        self.overhead_tokens = overhead_tokens
+        self._estimator = TokenEstimator(model=model)
+
+    @property
+    def effective_budget(self) -> int:
+        return max(0, self.budget - self.overhead_tokens)
+
+    def pack(
+        self,
+        items: list[TItem],
+        *,
+        priority_fn: Callable[[TItem], float] | None = None,
+        group_fn: Callable[[TItem], str] | None = None,
+    ) -> PackedContext[TItem]:
+        if not items:
+            return PackedContext(
+                included=[],
+                excluded=[],
+                total_tokens=0,
+                budget_tokens=self.budget,
+            )
+
+        scored: list[tuple[TItem, int, float]] = []
+        for it in items:
+            text = self._item_tokensource(it)
+            tok = self._estimator.count_tokens(text)
+            pri = float(priority_fn(it)) if priority_fn else 0.0
+            scored.append((it, tok, pri))
+
+        if self.strategy == PackingStrategy.SMALLEST_FIRST:
+            scored.sort(key=lambda x: x[1])
+        elif self.strategy == PackingStrategy.PRIORITY:
+            scored.sort(key=lambda x: (-x[2], x[1]))
+        elif self.strategy == PackingStrategy.ROUND_ROBIN and group_fn:
+            groups: dict[str, list[tuple[TItem, int, float]]] = {}
+            for row in scored:
+                g = group_fn(row[0])
+                groups.setdefault(g, []).append(row)
+            order_keys = [k for k in groups if groups[k]]
+            merged: list[tuple[TItem, int, float]] = []
+            if order_keys:
+                idx = 0
+                while any(groups[k] for k in order_keys):
+                    k = order_keys[idx % len(order_keys)]
+                    if groups[k]:
+                        merged.append(groups[k].pop(0))
+                    idx += 1
+                scored = merged
+
+        included: list[TItem] = []
+        excluded: list[TItem] = []
+        used = self.overhead_tokens
+        cap = self.budget
+
+        for it, tok, _ in scored:
+            if used + tok <= cap:
+                included.append(it)
+                used += tok
+            else:
+                excluded.append(it)
+
+        return PackedContext(
+            included=included,
+            excluded=excluded,
+            total_tokens=used,
+            budget_tokens=self.budget,
+        )
+
+    def pack_messages(self, messages: list[dict[str, str]]) -> PackedContext[dict[str, str]]:
+        return cast(
+            "PackedContext[dict[str, str]]",
+            self.pack(cast(list[Any], messages)),
+        )
+
+    def split_chunks(self, text: str, *, chunk_overlap: int = 0) -> list[str]:
+        if chunk_overlap < 0 or chunk_overlap >= self.effective_budget:
+            msg = "chunk_overlap must be non-negative and less than effective budget"
+            raise ValueError(msg)
+        if not text:
+            return []
+        enc = self._estimator._enc
+        tokens = enc.encode(text)
+        if len(tokens) <= self.effective_budget:
+            return [text]
+
+        step = max(1, self.effective_budget - chunk_overlap)
+        chunks: list[str] = []
+        start = 0
+        while start < len(tokens):
+            end = min(start + self.effective_budget, len(tokens))
+            chunks.append(enc.decode(tokens[start:end]))
+            if end >= len(tokens):
+                break
+            start += step
+        return chunks
+
+    @staticmethod
+    def _item_tokensource(item: object) -> str:
+        if isinstance(item, dict):
+            role = str(item.get("role", ""))
+            content = str(item.get("content", ""))
+            return f"{role}\n{content}"
+        return str(item)

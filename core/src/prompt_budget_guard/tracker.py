@@ -27,11 +27,12 @@ import json
 import logging
 import sqlite3
 import uuid
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Generator, Literal
+from typing import Any, Literal
 
 from prompt_budget_guard.core.migration import migrate
 from prompt_budget_guard.estimator import get_pricing
@@ -68,11 +69,13 @@ def _compute_cost(model: str, prompt_tokens: int, completion_tokens: int) -> flo
             if family in lower and family in pricing:
                 costs = pricing[family]
                 break
+    if costs is None and "gpt-4o" in lower:
+        costs = pricing.get("gpt-4o")
     if costs is None:
         return 0.0
-    return (prompt_tokens / 1_000_000) * costs["in"] + (
-        completion_tokens / 1_000_000
-    ) * costs["out"]
+    return (prompt_tokens / 1_000_000) * costs["in"] + (completion_tokens / 1_000_000) * costs[
+        "out"
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -260,8 +263,8 @@ class UsageTracker:
         completion_tokens: int,
         project: str = "default",
         surface: Surface = "cli",
-        tags: list | None = None,
-        metadata: dict | None = None,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
         cost_usd: float | None = None,
         timestamp: datetime | None = None,
         prompt_hash: str | None = None,
@@ -286,7 +289,7 @@ class UsageTracker:
             UUID4 string that uniquely identifies the new record.
         """
         record_id = str(uuid.uuid4())
-        ts = (timestamp or datetime.now(tz=timezone.utc)).isoformat()
+        ts = (timestamp or datetime.now(tz=UTC)).isoformat()
         cost = (
             cost_usd
             if cost_usd is not None
@@ -336,9 +339,7 @@ class UsageTracker:
         Returns:
             List of :class:`UsageRecord` instances.
         """
-        clauses, params = self._build_clauses(
-            model=model, session_id=session_id, since=since
-        )
+        clauses, params = self._build_clauses(model=model, session_id=session_id, since=since)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         lim = f"LIMIT {limit:d}" if limit is not None else ""
         rows = self._conn.execute(
@@ -364,9 +365,7 @@ class UsageTracker:
         Returns:
             :class:`UsageSummary` with totals, averages, and period bounds.
         """
-        clauses, params = self._build_clauses(
-            model=model, session_id=session_id, since=since
-        )
+        clauses, params = self._build_clauses(model=model, session_id=session_id, since=since)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         row = self._conn.execute(
             f"""
@@ -383,9 +382,7 @@ class UsageTracker:
             params,
         ).fetchone()
 
-        models: list[str] = (
-            sorted(row["models"].split(",")) if row["models"] else []
-        )
+        models: list[str] = sorted(row["models"].split(",")) if row["models"] else []
         t_start = datetime.fromisoformat(row["t_start"]) if row["t_start"] else None
         t_end = datetime.fromisoformat(row["t_end"]) if row["t_end"] else None
 
@@ -408,9 +405,7 @@ class UsageTracker:
         Returns:
             Number of rows deleted.
         """
-        cur = self._conn.execute(
-            "DELETE FROM usage_log WHERE session_id = ?", (session_id,)
-        )
+        cur = self._conn.execute("DELETE FROM usage_log WHERE session_id = ?", (session_id,))
         self._conn.commit()
         return cur.rowcount
 
@@ -449,9 +444,7 @@ class UsageTracker:
 
         post = self.summarize()
         if max_tokens is not None and post.total_tokens > max_tokens:
-            raise BudgetExceededError(
-                f"Token budget exceeded: {post.total_tokens} > {max_tokens}"
-            )
+            raise BudgetExceededError(f"Token budget exceeded: {post.total_tokens} > {max_tokens}")
         if max_usd is not None and post.total_cost_usd > max_usd:
             raise BudgetExceededError(
                 f"USD budget exceeded: ${post.total_cost_usd:.6f} > ${max_usd:.6f}"

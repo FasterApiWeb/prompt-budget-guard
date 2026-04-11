@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pbg-cli"
+version = "0.1.0"
+description = "Command-line interface for prompt-budget-guard"
+readme = "../README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "click>=8.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "mypy>=1.11",
+]
+
+[project.scripts]
+pbg = "pbg_cli.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pbg_cli"]

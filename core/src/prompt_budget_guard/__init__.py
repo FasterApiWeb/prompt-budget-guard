@@ -1,33 +1,30 @@
-"""prompt-budget-guard: Token estimation, context packing, and budget tracking for LLM applications."""
+"""prompt-budget-guard: token estimation, context packing, and budget tracking."""
 
 from __future__ import annotations
 
 __version__ = "0.1.0"
 __all__ = [
-    # estimator
-    "TokenEstimator",
-    "EstimateResult",
-    "PRICING",
+    "CONTEXT_LIMITS",
     "CONTEXT_WINDOWS",
-    "get_pricing",
-    "refresh_pricing",
-    # packer
-    "ContextPacker",
-    "PackResult",
-    # tracker
-    "UsageTracker",
-    "UsageRecord",
-    "UsageSummary",
+    "PRICING",
     "BudgetExceededError",
     "BudgetStatus",
     "BurnRate",
-    # backward-compat alias
-    "Summary",
-    # compressor
-    "PromptCompressor",
-    "CompressResult",
     "CacheHint",
+    "CompressResult",
+    "ContextPacker",
+    "EstimateResult",
+    "EstimationResult",
+    "PackResult",
+    "PromptCompressor",
     "Strategy",
+    "Summary",
+    "TokenEstimator",
+    "UsageRecord",
+    "UsageSummary",
+    "UsageTracker",
+    "get_pricing",
+    "refresh_pricing",
 ]
 
 from prompt_budget_guard.compressor import (
@@ -37,9 +34,11 @@ from prompt_budget_guard.compressor import (
     Strategy,
 )
 from prompt_budget_guard.estimator import (
+    CONTEXT_LIMITS,
     CONTEXT_WINDOWS,
     PRICING,
     EstimateResult,
+    EstimationResult,
     TokenEstimator,
     get_pricing,
     refresh_pricing,
