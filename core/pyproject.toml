@@ -55,9 +55,13 @@ Issues = "https://github.com/fasterapiweb/prompt-budget-guard/issues"
 packages = ["src/prompt_budget_guard"]
 artifacts = ["src/prompt_budget_guard/core/schema.sql"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"pricing.toml" = "prompt_budget_guard/pricing.toml"
+
 [tool.hatch.build.targets.sdist]
 include = [
     "src/",
+    "pricing.toml",
     "pyproject.toml",
     "../README.md",
     "../LICENSE",

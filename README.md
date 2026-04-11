@@ -7,6 +7,7 @@ Monorepo for token estimation, context packing, usage tracking, and related surf
 | Path | Description |
 |------|-------------|
 | `core/` | Python library `prompt-budget-guard` (`core/src/prompt_budget_guard/`) |
+| `core/pricing.toml` | Model API rates and context windows (see `scripts/update_pricing.py`) |
 | `cli/` | `pbg` CLI (`pbg-cli`) |
 | `mcp/` | MCP HTTP server (`pbg-mcp`, `pbg-serve`) |
 | `vscode-extension/` | VS Code extension (TypeScript) |

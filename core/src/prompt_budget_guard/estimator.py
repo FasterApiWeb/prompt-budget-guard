@@ -25,10 +25,10 @@ import tiktoken
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Context window sizes (tokens)
+# Context window sizes (tokens) — defaults; overridden by ``pricing.toml``
 # ---------------------------------------------------------------------------
 
-CONTEXT_WINDOWS: dict[str, int] = {
+_DEFAULT_CONTEXT_WINDOWS: dict[str, int] = {
     "claude-haiku-4-5-20251001": 200_000,
     "claude-3-5-haiku-20241022": 200_000,
     "claude-3-haiku-20240307": 200_000,
@@ -47,8 +47,7 @@ CONTEXT_WINDOWS: dict[str, int] = {
     "o1-mini": 128_000,
 }
 
-#: Alias for callers that expect the older ``CONTEXT_LIMITS`` name.
-CONTEXT_LIMITS: dict[str, int] = CONTEXT_WINDOWS
+CONTEXT_WINDOWS: dict[str, int]
 
 
 def _encoding_name_for_model(model: str) -> str:
@@ -63,26 +62,65 @@ def _encoding_name_for_model(model: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# TOML-backed base pricing
+# TOML-backed base pricing (``core/pricing.toml``, force-included in the wheel)
 # ---------------------------------------------------------------------------
 
 
-def _load_toml_pricing() -> dict[str, dict[str, float]]:
-    """Load the base pricing table from the ``pricing.toml`` file bundled with
-    the package.
+def _normalize_model_costs(row: dict[str, Any]) -> dict[str, float]:
+    """Return ``{"in": usd_per_1m, "out": usd_per_1m}`` from a TOML model table."""
+    if "input_per_1m" in row and "output_per_1m" in row:
+        return {
+            "in": float(row["input_per_1m"]),
+            "out": float(row["output_per_1m"]),
+        }
+    if "in" in row and "out" in row:
+        return {"in": float(row["in"]), "out": float(row["out"])}
+    msg = "Model pricing row must have input_per_1m/output_per_1m or in/out"
+    raise ValueError(msg)
 
-    Returns:
-        Dict mapping model family name to ``{"in": float, "out": float}`` where
-        all values are USD per 1 million tokens.
-    """
-    ref = importlib.resources.files("prompt_budget_guard").joinpath("pricing.toml")
-    with importlib.resources.as_file(ref) as path, open(path, "rb") as fh:
-        data: dict[str, Any] = tomllib.load(fh)
-    return {name: dict(costs) for name, costs in data["models"].items()}
+
+def _load_pricing_config() -> tuple[dict[str, dict[str, float]], dict[str, int]]:
+    """Load ``pricing.toml``: per-model costs and optional ``context_window``."""
+    # Wheel / installed: bundled next to the package. Editable dev: ``core/pricing.toml``.
+    repo_toml = Path(__file__).resolve().parents[2] / "pricing.toml"
+    if repo_toml.is_file():
+        with repo_toml.open("rb") as fh:
+            data: dict[str, Any] = tomllib.load(fh)
+    else:
+        ref = importlib.resources.files("prompt_budget_guard").joinpath("pricing.toml")
+        with importlib.resources.as_file(ref) as path, open(path, "rb") as fh:
+            data = tomllib.load(fh)
+    models = data.get("models")
+    if not isinstance(models, dict):
+        msg = "pricing.toml must contain a [models] table"
+        raise ValueError(msg)
+    costs: dict[str, dict[str, float]] = {}
+    windows: dict[str, int] = {}
+    for name, raw in models.items():
+        if not isinstance(raw, dict):
+            continue
+        row = dict(raw)
+        cw = row.pop("context_window", None)
+        if cw is not None:
+            windows[str(name)] = int(cw)
+        if not row:
+            continue
+        costs[str(name)] = _normalize_model_costs(row)
+    return costs, windows
 
 
-#: Base pricing loaded from the bundled TOML file at module import time.
-PRICING: dict[str, dict[str, float]] = _load_toml_pricing()
+def _build_context_windows(toml_windows: dict[str, int]) -> dict[str, int]:
+    merged = dict(_DEFAULT_CONTEXT_WINDOWS)
+    merged.update(toml_windows)
+    return merged
+
+
+_PRICING_LOAD = _load_pricing_config()
+PRICING: dict[str, dict[str, float]] = _PRICING_LOAD[0]
+CONTEXT_WINDOWS = _build_context_windows(_PRICING_LOAD[1])
+
+#: Alias for callers that expect the older ``CONTEXT_LIMITS`` name.
+CONTEXT_LIMITS: dict[str, int] = CONTEXT_WINDOWS
 
 # ---------------------------------------------------------------------------
 # Live pricing cache constants
