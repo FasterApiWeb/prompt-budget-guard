@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Eight FastMCP tools with SQLite audit (`surface=mcp`).
 
+- Documentation: README, MkDocs site, CLI / VS Code / MCP references, CONTRIBUTING, issue templates.
+
 ---
 
 ## [1.0.0] — planned
