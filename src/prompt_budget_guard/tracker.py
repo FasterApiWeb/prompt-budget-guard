@@ -1,202 +1,203 @@
 """Persistent LLM token-usage tracking backed by SQLite.
 
-Every call to :meth:`UsageTracker.log` writes one row to a local SQLite
-database.  :meth:`get_summary` aggregates those rows over a flexible time
-period; :meth:`check_budget` compares current spending against per-project
-limits configured with :meth:`set_budget`; and :meth:`get_burn_rate` computes
-daily/weekly spending rates with a week-over-week trend.
+The database schema is created (or migrated) automatically the first time a
+:class:`UsageTracker` instance is constructed—no manual setup required.
+
+Quick start::
+
+    tracker = UsageTracker("usage.db")
+    record_id = tracker.record(
+        model="claude-sonnet-4-6",
+        prompt_tokens=1_200,
+        completion_tokens=350,
+        project="my-app",
+        surface="cli",
+    )
+    summary = tracker.summarize()
+    print(f"{summary.total_records} calls, {summary.total_tokens} tokens")
+
+    with tracker.budget_guard(max_tokens=500_000) as summary:
+        # BudgetExceededError raised on exit if limit is breached
+        tracker.record(model="gpt-4o", prompt_tokens=100, completion_tokens=50)
 """
 
 from __future__ import annotations
 
+import json
 import logging
-import re
-import sys
+import sqlite3
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Generator, Literal
 
-import sqlite_utils
-
+from prompt_budget_guard.core.migration import migrate
 from prompt_budget_guard.estimator import get_pricing
 
 logger = logging.getLogger(__name__)
 
+Surface = Literal["cli", "vscode", "mcp"]
+
 # ---------------------------------------------------------------------------
-# Period parsing
+# Module-level cost helper (tests import _compute_cost directly)
 # ---------------------------------------------------------------------------
 
-_PERIOD_ALIASES: dict[str, int] = {
-    "today": 1,
-    "yesterday": 1,
-    "7d": 7,
-    "week": 7,
-    "30d": 30,
-    "month": 30,
-    "90d": 90,
-    "quarter": 90,
-    "365d": 365,
-    "year": 365,
-    "all": 0,
-}
 
+def _compute_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
+    """Return estimated USD cost for *model* given token counts.
 
-def _parse_period(period: str) -> tuple[datetime | None, datetime | None]:
-    """Convert a human-readable *period* string to ``(since, until)`` UTC datetimes.
-
-    Supported formats:
-
-    * Aliases: ``"today"``, ``"yesterday"``, ``"7d"``, ``"week"``, ``"30d"``,
-      ``"month"``, ``"90d"``, ``"quarter"``, ``"365d"``, ``"year"``, ``"all"``
-    * Rolling days: ``"14d"``, ``"60d"``, etc.
-    * Calendar month: ``"2024-01"`` (full calendar month)
-    * Calendar year: ``"2024"`` (full calendar year)
+    Looks up the model in the current pricing table; falls back to a
+    family-level match (``haiku`` / ``sonnet`` / ``opus``) when an exact
+    match is not found.  Returns ``0.0`` for completely unknown models.
 
     Args:
-        period: A period descriptor string.
+        model: Model identifier, e.g. ``"claude-sonnet-4-6"`` or ``"gpt-4o"``.
+        prompt_tokens: Number of input tokens.
+        completion_tokens: Number of output tokens.
 
     Returns:
-        ``(since, until)`` where either may be ``None`` (unbounded end/start).
-
-    Raises:
-        ValueError: If *period* cannot be parsed.
+        Estimated cost in USD.
     """
-    now = datetime.now(tz=timezone.utc)
-
-    if period in _PERIOD_ALIASES:
-        days = _PERIOD_ALIASES[period]
-        if days == 0:
-            return None, None
-        if period == "yesterday":
-            start = (now - timedelta(days=1)).replace(
-                hour=0, minute=0, second=0, microsecond=0
-            )
-            return start, start.replace(hour=23, minute=59, second=59, microsecond=999999)
-        return now - timedelta(days=days), now
-
-    # "Nd" rolling window
-    if re.match(r"^\d+d$", period):
-        days = int(period[:-1])
-        return now - timedelta(days=days), now
-
-    # "YYYY-MM" calendar month
-    if re.match(r"^\d{4}-\d{2}$", period):
-        year, month = int(period[:4]), int(period[5:])
-        start = datetime(year, month, 1, tzinfo=timezone.utc)
-        end = (
-            datetime(year + 1, 1, 1, tzinfo=timezone.utc)
-            if month == 12
-            else datetime(year, month + 1, 1, tzinfo=timezone.utc)
-        )
-        return start, end - timedelta(microseconds=1)
-
-    # "YYYY" calendar year
-    if re.match(r"^\d{4}$", period):
-        year = int(period)
-        start = datetime(year, 1, 1, tzinfo=timezone.utc)
-        end = datetime(year + 1, 1, 1, tzinfo=timezone.utc) - timedelta(microseconds=1)
-        return start, end
-
-    raise ValueError(
-        f"Unrecognised period {period!r}. "
-        "Use 'today', '7d', '30d', 'all', 'YYYY-MM', 'YYYY', or 'Nd'."
-    )
+    pricing = get_pricing()
+    costs = pricing.get(model)
+    if costs is None:
+        lower = model.lower()
+        for family in ("haiku", "sonnet", "opus"):
+            if family in lower and family in pricing:
+                costs = pricing[family]
+                break
+    if costs is None:
+        return 0.0
+    return (prompt_tokens / 1_000_000) * costs["in"] + (
+        completion_tokens / 1_000_000
+    ) * costs["out"]
 
 
 # ---------------------------------------------------------------------------
-# Dataclasses
+# Public dataclasses
 # ---------------------------------------------------------------------------
 
 
 @dataclass
-class Summary:
-    """Aggregate statistics over a filtered set of usage records."""
+class UsageRecord:
+    """A single persisted API-call record returned by :meth:`UsageTracker.get_records`."""
 
-    period: str
-    """The period descriptor that was queried (e.g. ``"7d"``, ``"2024-01"``)."""
+    id: str
+    """UUID4 identifier assigned at insert time."""
 
-    total_tokens_in: int
-    """Sum of all input/prompt tokens in the period."""
+    model: str
+    """Model identifier, e.g. ``"claude-sonnet-4-6"``."""
 
-    total_tokens_out: int
-    """Sum of all output/completion tokens in the period."""
+    prompt_tokens: int
+    """Input token count (stored as ``tokens_in`` in the database)."""
+
+    completion_tokens: int
+    """Output token count (stored as ``tokens_out`` in the database)."""
+
+    cost_usd: float
+    """Estimated cost in USD."""
+
+    timestamp: str
+    """ISO-8601 UTC timestamp string (stored as ``ts`` in the database)."""
+
+    project: str
+    """Project label, defaults to ``"default"``."""
+
+    surface: str
+    """Originating surface: ``"cli"``, ``"vscode"``, or ``"mcp"``."""
+
+    session_id: str | None
+    """Optional session identifier set at :class:`UsageTracker` construction time."""
+
+    prompt_hash: str | None
+    """Optional SHA-256 hex digest of the prompt."""
+
+    tags: str
+    """JSON-encoded list of tag strings, e.g. ``'["prod", "search"]'``."""
+
+    metadata: str
+    """JSON-encoded dict of arbitrary extra fields, e.g. ``'{"request_id": "x"}'``."""
+
+    @property
+    def total_tokens(self) -> int:
+        """Combined prompt + completion token count."""
+        return self.prompt_tokens + self.completion_tokens
+
+    @property
+    def total_cost_display(self) -> str:
+        """Human-readable cost string, e.g. ``"$0.004725"``."""
+        return f"${self.cost_usd:.6f}"
+
+
+@dataclass
+class UsageSummary:
+    """Aggregate statistics over a filtered set of :class:`UsageRecord` rows."""
+
+    total_records: int
+    """Number of records matched."""
+
+    total_prompt_tokens: int
+    """Sum of all input tokens."""
+
+    total_completion_tokens: int
+    """Sum of all output tokens."""
 
     total_cost_usd: float
-    """Total estimated cost in USD for the period."""
-
-    call_count: int
-    """Number of individual API calls recorded."""
+    """Total estimated cost in USD."""
 
     models_used: list[str]
-    """Distinct model identifiers seen in the period, sorted alphabetically."""
+    """Sorted list of distinct model identifiers seen."""
 
-    projects: list[str]
-    """Distinct project labels seen in the period, sorted alphabetically."""
+    period_start: datetime | None
+    """Earliest ``ts`` value in the result set, or ``None`` if empty."""
 
-    avg_cost_per_call: float
-    """Mean cost per API call in USD (0.0 if *call_count* is 0)."""
-
-    peak_day: str | None
-    """ISO date (``YYYY-MM-DD``) of the day with the highest spend, or ``None``."""
-
-    peak_day_cost: float
-    """Total cost on :attr:`peak_day` in USD."""
+    period_end: datetime | None
+    """Latest ``ts`` value in the result set, or ``None`` if empty."""
 
     @property
     def total_tokens(self) -> int:
         """Combined input + output token count."""
-        return self.total_tokens_in + self.total_tokens_out
+        return self.total_prompt_tokens + self.total_completion_tokens
+
+    @property
+    def average_tokens_per_call(self) -> float:
+        """Mean tokens per API call (``0.0`` when no records)."""
+        if self.total_records == 0:
+            return 0.0
+        return self.total_tokens / self.total_records
+
+
+# Backward-compatible alias for code that imports Summary from this module.
+Summary = UsageSummary
 
 
 @dataclass
 class BudgetStatus:
-    """Current budget consumption for a project over a given period."""
+    """Budget-consumption snapshot (kept for backward compatibility)."""
 
     remaining_tokens: int
-    """Tokens remaining under the configured limit.
-
-    :data:`sys.maxsize` indicates that no token budget has been set.
-    """
-
     remaining_usd: float
-    """USD remaining under the configured limit.
-
-    ``-1.0`` indicates that no USD budget has been set.
-    """
-
     pct_used: float
-    """Percentage of the budget consumed (0–100).  0.0 when no budget is set."""
-
     over_budget: bool
-    """``True`` if current spending exceeds either the token or USD limit."""
 
 
 @dataclass
 class BurnRate:
-    """Rolling token-consumption and cost-rate metrics."""
+    """Rolling spend and token-rate metrics (kept for backward compatibility)."""
 
     daily_usd: float
-    """Average spend per calendar day over the past 7 days."""
-
     weekly_usd: float
-    """Total spend over the past 7 days."""
-
     monthly_projected_usd: float
-    """30-day cost projection based on :attr:`daily_usd`."""
-
     trend: str
-    """Direction of spending change: ``"increasing"``, ``"decreasing"``, or
-    ``"stable"``."""
-
     trend_pct: float
-    """Week-over-week percentage change in spend (positive = more expensive)."""
-
     daily_tokens_in: float
-    """Average input tokens per day over the last 7 days."""
-
     daily_tokens_out: float
-    """Average output tokens per day over the last 7 days."""
+
+
+class BudgetExceededError(Exception):
+    """Raised by :meth:`UsageTracker.budget_guard` when a limit is breached."""
 
 
 # ---------------------------------------------------------------------------
@@ -207,28 +208,24 @@ class BurnRate:
 class UsageTracker:
     """Log LLM API calls and query usage statistics from a SQLite database.
 
-    Each call to :meth:`log` inserts one row.  :meth:`get_summary` aggregates
-    over a flexible period; :meth:`check_budget` compares usage against limits
-    set via :meth:`set_budget`; and :meth:`get_burn_rate` gives rolling-rate
-    metrics.
+    The schema is created / migrated automatically on the first construction
+    via :mod:`prompt_budget_guard.core.migration`.
+
+    Args:
+        db_path: Path to the SQLite file, or ``":memory:"`` for an isolated
+                 in-memory database (useful in tests).
+        session_id: Optional label stamped on every row inserted by this
+                    instance.  Pass ``None`` to store SQL ``NULL``.
 
     Example::
 
-        tracker = UsageTracker("usage.db")
-        row_id = tracker.log(
-            tokens_in=1_200,
-            tokens_out=350,
-            model="claude-sonnet-4-6",
-            cost=0.004725,
-            project="my-app",
-        )
-        tracker.set_budget(max_tokens=500_000, max_usd=10.0, project="my-app")
-        status = tracker.check_budget(project="my-app")
-        print(status.over_budget, f"{status.pct_used:.1f}%")
+        tracker = UsageTracker("usage.db", session_id="run-42")
+        rid = tracker.record(model="gpt-4o", prompt_tokens=500, completion_tokens=100)
+        summary = tracker.summarize(session_id="run-42")
+        print(summary.total_cost_usd)
     """
 
-    _USAGE_TABLE: str = "usage"
-    _BUDGETS_TABLE: str = "budgets"
+    _TABLE = "usage_log"
 
     def __init__(
         self,
@@ -236,439 +233,268 @@ class UsageTracker:
         *,
         session_id: str | None = None,
     ) -> None:
-        """
-        Args:
-            db_path: Path to the SQLite database file.  Pass ``":memory:"`` for
-                an in-memory database (useful in tests).
-            session_id: Optional label attached to every row inserted by this
-                instance.  ``None`` stores a SQL NULL in the ``session_id``
-                column.
-        """
-        self.db_path = db_path
+        self.db_path = str(db_path)
         self.session_id = session_id
-        self._db = sqlite_utils.Database(db_path)
-        self._ensure_schema()
+
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+
+        # WAL mode only makes sense for real files.
+        if self.db_path != ":memory:":
+            self._conn.execute("PRAGMA journal_mode=WAL")
+
+        self._conn.execute("PRAGMA foreign_keys=ON")
+
+        # Auto-create / migrate schema on first use.
+        migrate(self._conn)
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
-    def log(
+    def record(
         self,
-        tokens_in: int,
-        tokens_out: int,
-        model: str,
-        cost: float,
-        project: str,
         *,
-        prompt_hash: str | None = None,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        project: str = "default",
+        surface: Surface = "cli",
+        tags: list | None = None,
         metadata: dict | None = None,
-    ) -> int:
-        """Record a single LLM API call and return the new row's integer ID.
+        cost_usd: float | None = None,
+        timestamp: datetime | None = None,
+        prompt_hash: str | None = None,
+    ) -> str:
+        """Record a single LLM API call and return its UUID.
 
         Args:
-            tokens_in: Number of input/prompt tokens consumed.
-            tokens_out: Number of output/completion tokens generated.
-            model: The model identifier (e.g. ``"claude-sonnet-4-6"``).
-            cost: Total cost in USD for this call.
-            project: A label grouping related calls (e.g. app or feature name).
-            prompt_hash: Optional content hash of the prompt (e.g. SHA-256 hex
-                digest).  Useful for deduplication or cache-hit analysis.
-            metadata: Optional JSON-serialisable dict of extra fields stored
-                alongside the record.
+            model: Model identifier.
+            prompt_tokens: Number of input / prompt tokens consumed.
+            completion_tokens: Number of output / completion tokens generated.
+            project: Logical grouping label.  Defaults to ``"default"``.
+            surface: Originating surface — ``"cli"``, ``"vscode"``, or
+                     ``"mcp"``.  Defaults to ``"cli"``.
+            tags: Optional list of string tags stored as JSON.
+            metadata: Optional dict of extra fields stored as JSON.
+            cost_usd: Override the auto-computed USD cost.  When ``None`` the
+                      cost is derived from the current pricing table.
+            timestamp: Override the record timestamp.  Defaults to *now* (UTC).
+            prompt_hash: Optional SHA-256 hex digest of the prompt text.
 
         Returns:
-            Auto-assigned integer row ID of the newly created record.
+            UUID4 string that uniquely identifies the new record.
         """
-        import json
-
-        now = datetime.now(tz=timezone.utc).isoformat()
-        tbl = self._db[self._USAGE_TABLE]
-        tbl.insert(  # type: ignore[union-attr]
-            {
-                "timestamp": now,
-                "model": model,
-                "tokens_in": tokens_in,
-                "tokens_out": tokens_out,
-                "total_tokens": tokens_in + tokens_out,
-                "cost_usd": cost,
-                "project": project,
-                "session_id": self.session_id,
-                "prompt_hash": prompt_hash,
-                "metadata": json.dumps(metadata or {}),
-            }
+        record_id = str(uuid.uuid4())
+        ts = (timestamp or datetime.now(tz=timezone.utc)).isoformat()
+        cost = (
+            cost_usd
+            if cost_usd is not None
+            else _compute_cost(model, prompt_tokens, completion_tokens)
         )
-        return int(tbl.last_pk)  # type: ignore[union-attr, arg-type]
+        self._conn.execute(
+            """
+            INSERT INTO usage_log
+                (id, ts, model, project, tokens_in, tokens_out, cost_usd,
+                 prompt_hash, surface, session_id, tags, metadata)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record_id,
+                ts,
+                model,
+                project,
+                prompt_tokens,
+                completion_tokens,
+                cost,
+                prompt_hash,
+                surface,
+                self.session_id,
+                json.dumps(tags or []),
+                json.dumps(metadata or {}),
+            ),
+        )
+        self._conn.commit()
+        return record_id
 
-    def log_from_response(
+    def get_records(
         self,
-        response: object,
+        *,
+        limit: int | None = None,
+        model: str | None = None,
+        session_id: str | None = None,
+        since: datetime | None = None,
+    ) -> list[UsageRecord]:
+        """Return matching usage records ordered newest-first.
+
+        Args:
+            limit: Maximum number of records to return.  ``None`` returns all.
+            model: Filter to an exact model identifier.
+            session_id: Filter to a specific session label.
+            since: Inclusive lower-bound on the record timestamp.
+
+        Returns:
+            List of :class:`UsageRecord` instances.
+        """
+        clauses, params = self._build_clauses(
+            model=model, session_id=session_id, since=since
+        )
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = f"LIMIT {limit:d}" if limit is not None else ""
+        rows = self._conn.execute(
+            f"SELECT * FROM usage_log {where} ORDER BY ts DESC {lim}",
+            params,
+        ).fetchall()
+        return [_row_to_record(r) for r in rows]
+
+    def summarize(
+        self,
         *,
         model: str | None = None,
-        project: str = "default",
-    ) -> int:
-        """Record usage directly from an Anthropic or OpenAI SDK response object.
-
-        Supports ``anthropic.types.Message`` (``usage.input_tokens``) and
-        OpenAI ``ChatCompletion`` (``usage.prompt_tokens``).  Cost is computed
-        automatically from the current pricing table.
+        session_id: str | None = None,
+        since: datetime | None = None,
+    ) -> UsageSummary:
+        """Return aggregate statistics over matching records.
 
         Args:
-            response: The raw SDK response object.
-            model: Override the model name extracted from the response.
-            project: Project label for the record.
+            model: Filter to an exact model identifier.
+            session_id: Filter to a specific session label.
+            since: Inclusive lower-bound on the record timestamp.
 
         Returns:
-            Auto-assigned integer row ID of the created record.
-
-        Raises:
-            ValueError: If the response has no recognisable ``.usage`` attribute
-                or the usage object does not contain expected token fields.
+            :class:`UsageSummary` with totals, averages, and period bounds.
         """
-        usage = getattr(response, "usage", None)
-        if usage is None:
-            raise ValueError("Response object has no .usage attribute")
-
-        detected_model: str = model or getattr(response, "model", "unknown")
-
-        if hasattr(usage, "input_tokens"):
-            tokens_in, tokens_out = int(usage.input_tokens), int(usage.output_tokens)
-        elif hasattr(usage, "prompt_tokens"):
-            tokens_in = int(usage.prompt_tokens)
-            tokens_out = int(usage.completion_tokens)
-        else:
-            raise ValueError(f"Unrecognised usage object type: {type(usage)}")
-
-        cost = self._compute_cost(detected_model, tokens_in, tokens_out)
-        return self.log(
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-            model=detected_model,
-            cost=cost,
-            project=project,
+        clauses, params = self._build_clauses(
+            model=model, session_id=session_id, since=since
         )
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        row = self._conn.execute(
+            f"""
+            SELECT
+                COUNT(*)                     AS n,
+                COALESCE(SUM(tokens_in),  0) AS ti,
+                COALESCE(SUM(tokens_out), 0) AS to_,
+                COALESCE(SUM(cost_usd), 0.0) AS cost,
+                MIN(ts)                      AS t_start,
+                MAX(ts)                      AS t_end,
+                GROUP_CONCAT(DISTINCT model) AS models
+            FROM usage_log {where}
+            """,
+            params,
+        ).fetchone()
 
-    def get_summary(
-        self,
-        period: str = "30d",
-        project: str | None = None,
-    ) -> Summary:
-        """Return aggregate usage statistics for the specified time period.
+        models: list[str] = (
+            sorted(row["models"].split(",")) if row["models"] else []
+        )
+        t_start = datetime.fromisoformat(row["t_start"]) if row["t_start"] else None
+        t_end = datetime.fromisoformat(row["t_end"]) if row["t_end"] else None
 
-        Args:
-            period: Time window to aggregate.  Supported values:
-
-                * Aliases: ``"today"``, ``"7d"``, ``"week"``, ``"30d"``,
-                  ``"month"``, ``"90d"``, ``"quarter"``, ``"year"``, ``"all"``
-                * Rolling: ``"14d"``, ``"60d"``, …
-                * Calendar month: ``"2024-01"``
-                * Calendar year: ``"2024"``
-            project: Filter results to this project label.  ``None`` (default)
-                aggregates across all projects.
-
-        Returns:
-            :class:`Summary` with aggregated metrics for the period.
-        """
-        since, until = _parse_period(period)
-        rows = list(self._query_rows(since=since, until=until, project=project))
-
-        if not rows:
-            return Summary(
-                period=period,
-                total_tokens_in=0,
-                total_tokens_out=0,
-                total_cost_usd=0.0,
-                call_count=0,
-                models_used=[],
-                projects=[],
-                avg_cost_per_call=0.0,
-                peak_day=None,
-                peak_day_cost=0.0,
-            )
-
-        total_in = sum(r["tokens_in"] for r in rows)
-        total_out = sum(r["tokens_out"] for r in rows)
-        total_cost = sum(r["cost_usd"] for r in rows)
-        models = sorted({r["model"] for r in rows})
-        projects = sorted({r["project"] for r in rows})
-
-        day_costs: dict[str, float] = {}
-        for r in rows:
-            day = r["timestamp"][:10]
-            day_costs[day] = day_costs.get(day, 0.0) + r["cost_usd"]
-        peak_day = max(day_costs, key=day_costs.__getitem__)
-
-        return Summary(
-            period=period,
-            total_tokens_in=total_in,
-            total_tokens_out=total_out,
-            total_cost_usd=round(total_cost, 8),
-            call_count=len(rows),
+        return UsageSummary(
+            total_records=row["n"],
+            total_prompt_tokens=row["ti"],
+            total_completion_tokens=row["to_"],
+            total_cost_usd=round(row["cost"], 8),
             models_used=models,
-            projects=projects,
-            avg_cost_per_call=round(total_cost / len(rows), 8),
-            peak_day=peak_day,
-            peak_day_cost=round(day_costs[peak_day], 8),
+            period_start=t_start,
+            period_end=t_end,
         )
 
-    def set_budget(
+    def delete_session(self, session_id: str) -> int:
+        """Delete all records for *session_id* and return the number removed.
+
+        Args:
+            session_id: The session label to purge.
+
+        Returns:
+            Number of rows deleted.
+        """
+        cur = self._conn.execute(
+            "DELETE FROM usage_log WHERE session_id = ?", (session_id,)
+        )
+        self._conn.commit()
+        return cur.rowcount
+
+    @contextmanager
+    def budget_guard(
         self,
         *,
-        max_tokens: int = 0,
-        max_usd: float = 0.0,
-        project: str = "default",
-    ) -> None:
-        """Configure or update a budget limit for a project.
+        max_tokens: int | None = None,
+        max_usd: float | None = None,
+    ) -> Generator[UsageSummary, None, None]:
+        """Context manager that raises :exc:`BudgetExceededError` when limits are exceeded.
 
-        Budget limits are applied per rolling 30-day period in
-        :meth:`check_budget`.  Call this method again with new values to update
-        an existing limit.
+        The check is performed **after** the ``with`` block completes, so any
+        :meth:`record` calls inside the block are evaluated in aggregate.
 
         Args:
-            max_tokens: Maximum combined input+output tokens per rolling 30-day
-                period.  Pass ``0`` to impose no token limit.
-            max_usd: Maximum spend in USD per rolling 30-day period.  Pass
-                ``0.0`` to impose no USD limit.
-            project: Project label this budget applies to.  Defaults to
-                ``"default"``.
+            max_tokens: Maximum combined token count allowed.
+            max_usd: Maximum USD spend allowed.
+
+        Yields:
+            :class:`UsageSummary` snapshot taken at context entry (before any
+            records are added inside the block).
+
+        Raises:
+            BudgetExceededError: If total tokens or USD cost after the block
+                                 exceeds the specified limit.
+
+        Example::
+
+            with tracker.budget_guard(max_tokens=50_000) as pre_summary:
+                tracker.record(model="gpt-4o", prompt_tokens=100, completion_tokens=50)
+            # BudgetExceededError raised here if 150 tokens > 50_000 (it won't be)
         """
-        self._db[self._BUDGETS_TABLE].upsert(  # type: ignore[union-attr]
-            {"project": project, "max_tokens": max_tokens, "max_usd": max_usd},
-            pk="project",
-        )
+        pre = self.summarize()
+        yield pre
 
-    def check_budget(
-        self,
-        project: str | None = None,
-        period: str | None = None,
-    ) -> BudgetStatus:
-        """Compare current spending against the configured budget for *project*.
-
-        If no budget has been configured for *project*, all remaining values
-        reflect an unbounded allowance (``over_budget=False``,
-        ``pct_used=0.0``, ``remaining_tokens=sys.maxsize``,
-        ``remaining_usd=-1.0``).
-
-        Args:
-            project: Project label to check.  Falls back to ``"default"`` when
-                ``None``.
-            period: Time window over which to measure spend.  Defaults to
-                ``"30d"`` (rolling 30 days) when ``None``.
-
-        Returns:
-            :class:`BudgetStatus` with remaining capacity and an over-budget
-            flag.
-        """
-        effective_project = project or "default"
-        effective_period = period or "30d"
-
-        budget_row: dict | None = next(
-            self._db[self._BUDGETS_TABLE].rows_where(  # type: ignore[union-attr]
-                "project = ?", [effective_project]
-            ),
-            None,
-        )
-
-        summary = self.get_summary(effective_period, project=effective_project)
-
-        if budget_row is None:
-            return BudgetStatus(
-                remaining_tokens=sys.maxsize,
-                remaining_usd=-1.0,
-                pct_used=0.0,
-                over_budget=False,
+        post = self.summarize()
+        if max_tokens is not None and post.total_tokens > max_tokens:
+            raise BudgetExceededError(
+                f"Token budget exceeded: {post.total_tokens} > {max_tokens}"
             )
-
-        max_tokens: int = int(budget_row["max_tokens"])
-        max_usd: float = float(budget_row["max_usd"])
-        used_tokens: int = summary.total_tokens
-        used_usd: float = summary.total_cost_usd
-
-        has_token_limit = max_tokens > 0
-        has_usd_limit = max_usd > 0.0
-
-        if not has_token_limit and not has_usd_limit:
-            # Budget row exists but all limits are zero → treat as unlimited
-            return BudgetStatus(
-                remaining_tokens=sys.maxsize,
-                remaining_usd=-1.0,
-                pct_used=0.0,
-                over_budget=False,
+        if max_usd is not None and post.total_cost_usd > max_usd:
+            raise BudgetExceededError(
+                f"USD budget exceeded: ${post.total_cost_usd:.6f} > ${max_usd:.6f}"
             )
-
-        pct_tokens = (used_tokens / max_tokens * 100) if has_token_limit else 0.0
-        pct_usd = (used_usd / max_usd * 100) if has_usd_limit else 0.0
-        pct_used = round(max(pct_tokens, pct_usd), 4)
-
-        over_budget = (has_token_limit and used_tokens > max_tokens) or (
-            has_usd_limit and used_usd > max_usd
-        )
-
-        remaining_tokens = (
-            max(0, max_tokens - used_tokens) if has_token_limit else sys.maxsize
-        )
-        remaining_usd = (
-            round(max(0.0, max_usd - used_usd), 8) if has_usd_limit else -1.0
-        )
-
-        return BudgetStatus(
-            remaining_tokens=remaining_tokens,
-            remaining_usd=remaining_usd,
-            pct_used=pct_used,
-            over_budget=over_budget,
-        )
-
-    def get_burn_rate(self) -> BurnRate:
-        """Compute rolling spend and token-consumption rates.
-
-        Calculates metrics over the past 7 and 14 days to determine the current
-        daily rate, a 30-day cost projection, and the week-over-week trend.
-
-        Returns:
-            :class:`BurnRate` with daily/weekly/projected USD costs and a trend
-            indicator (``"increasing"``, ``"decreasing"``, or ``"stable"``).
-        """
-        now = datetime.now(tz=timezone.utc)
-        week_since = now - timedelta(days=7)
-        fortnight_since = now - timedelta(days=14)
-
-        this_week = list(self._query_rows(since=week_since, until=now))
-        prev_week = list(self._query_rows(since=fortnight_since, until=week_since))
-
-        weekly_cost = sum(r["cost_usd"] for r in this_week)
-        prev_weekly_cost = sum(r["cost_usd"] for r in prev_week)
-        daily_usd = weekly_cost / 7
-
-        tokens_in_total = sum(r["tokens_in"] for r in this_week)
-        tokens_out_total = sum(r["tokens_out"] for r in this_week)
-
-        if prev_weekly_cost == 0:
-            trend_pct = 0.0
-            trend = "stable"
-        else:
-            trend_pct = round(
-                (weekly_cost - prev_weekly_cost) / prev_weekly_cost * 100, 2
-            )
-            if trend_pct > 5:
-                trend = "increasing"
-            elif trend_pct < -5:
-                trend = "decreasing"
-            else:
-                trend = "stable"
-
-        return BurnRate(
-            daily_usd=round(daily_usd, 8),
-            weekly_usd=round(weekly_cost, 8),
-            monthly_projected_usd=round(daily_usd * 30, 6),
-            trend=trend,
-            trend_pct=trend_pct,
-            daily_tokens_in=round(tokens_in_total / 7, 1),
-            daily_tokens_out=round(tokens_out_total / 7, 1),
-        )
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _ensure_schema(self) -> None:
-        """Create the usage and budgets tables and indices if they do not exist."""
-        if self._USAGE_TABLE not in self._db.table_names():
-            self._db[self._USAGE_TABLE].create(  # type: ignore[union-attr]
-                {
-                    "id": int,
-                    "timestamp": str,
-                    "model": str,
-                    "tokens_in": int,
-                    "tokens_out": int,
-                    "total_tokens": int,
-                    "cost_usd": float,
-                    "project": str,
-                    "session_id": str,
-                    "prompt_hash": str,
-                    "metadata": str,
-                },
-                pk="id",
-            )
-            for col in ("model", "project", "session_id", "timestamp", "prompt_hash"):
-                self._db[self._USAGE_TABLE].create_index(  # type: ignore[union-attr]
-                    [col], if_not_exists=True
-                )
-
-        if self._BUDGETS_TABLE not in self._db.table_names():
-            self._db[self._BUDGETS_TABLE].create(  # type: ignore[union-attr]
-                {
-                    "project": str,
-                    "max_tokens": int,
-                    "max_usd": float,
-                },
-                pk="project",
-            )
-
-    def _query_rows(
+    def _build_clauses(
         self,
         *,
+        model: str | None,
+        session_id: str | None,
         since: datetime | None,
-        until: datetime | None,
-        model: str | None = None,
-        project: str | None = None,
-    ) -> Iterable[dict]:
-        """Yield raw rows matching the given filters.
-
-        Args:
-            since: Inclusive lower bound on ``timestamp`` (UTC).
-            until: Inclusive upper bound on ``timestamp`` (UTC).
-            model: Exact model name filter, or ``None`` for all models.
-            project: Exact project label filter, or ``None`` for all projects.
-
-        Yields:
-            Row dicts from the usage table.
-        """
+    ) -> tuple[list[str], list[object]]:
         clauses: list[str] = []
         params: list[object] = []
-
-        if since:
-            clauses.append("timestamp >= ?")
-            params.append(since.isoformat())
-        if until:
-            clauses.append("timestamp <= ?")
-            params.append(until.isoformat())
-        if model:
+        if model is not None:
             clauses.append("model = ?")
             params.append(model)
-        if project:
-            clauses.append("project = ?")
-            params.append(project)
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if since is not None:
+            clauses.append("ts >= ?")
+            params.append(since.isoformat())
+        return clauses, params
 
-        where = " AND ".join(clauses) if clauses else None
-        yield from (
-            self._db[self._USAGE_TABLE].rows_where(where, params)  # type: ignore[union-attr]
-            if where
-            else self._db[self._USAGE_TABLE].rows  # type: ignore[union-attr]
-        )
 
-    @staticmethod
-    def _compute_cost(model: str, tokens_in: int, tokens_out: int) -> float:
-        """Estimate the USD cost for *model* given token counts.
-
-        Args:
-            model: Model identifier.
-            tokens_in: Input token count.
-            tokens_out: Output token count.
-
-        Returns:
-            Estimated cost in USD, or 0.0 if the model is not in the pricing
-            table.
-        """
-        pricing = get_pricing()
-        costs: dict[str, float] | None = pricing.get(model)
-        if costs is None:
-            lower = model.lower()
-            for family in ("haiku", "sonnet", "opus"):
-                if family in lower and family in pricing:
-                    costs = pricing[family]
-                    break
-        if costs is None:
-            return 0.0
-        return (tokens_in / 1_000_000) * costs["in"] + (
-            tokens_out / 1_000_000
-        ) * costs["out"]
+def _row_to_record(row: sqlite3.Row) -> UsageRecord:
+    """Convert a raw :class:`sqlite3.Row` from ``usage_log`` to a :class:`UsageRecord`."""
+    return UsageRecord(
+        id=row["id"],
+        model=row["model"],
+        prompt_tokens=row["tokens_in"],
+        completion_tokens=row["tokens_out"],
+        cost_usd=row["cost_usd"],
+        timestamp=row["ts"],
+        project=row["project"],
+        surface=row["surface"],
+        session_id=row["session_id"],
+        prompt_hash=row["prompt_hash"],
+        tags=row["tags"],
+        metadata=row["metadata"],
+    )
