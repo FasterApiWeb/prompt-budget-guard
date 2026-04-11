@@ -67,6 +67,7 @@ secrets.toml
 
 # Benchmark output
 benchmark_results/
+benchmark_results.json
 *.benchmark.csv
 
 # MCP server state

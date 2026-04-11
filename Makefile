@@ -12,6 +12,7 @@ SCRIPTS_DIR   := scripts
 MODEL         ?= gpt-4o
 BENCH_SUITE   ?= all
 BENCH_N       ?= 50
+BENCH_MODE    ?= latency
 SERVE_HOST    ?= 0.0.0.0
 SERVE_PORT    ?= 8000
 
@@ -21,7 +22,7 @@ help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 	@echo ""
-	@echo "Variables: MODEL=$(MODEL) BENCH_SUITE=$(BENCH_SUITE) BENCH_N=$(BENCH_N)"
+	@echo "Variables: MODEL=$(MODEL) BENCH_SUITE=$(BENCH_SUITE) BENCH_N=$(BENCH_N) BENCH_MODE=$(BENCH_MODE)"
 
 install-all: ## Editable install: core (+dev), cli, mcp
 	$(PIP) install --upgrade pip
@@ -54,8 +55,8 @@ build-ext: ## Build VSIX (requires npm)
 serve-mcp: ## Run MCP HTTP server
 	$(PYTHON) -m pbg_mcp.mcp_server
 
-benchmark: ## Run benchmarks
-	$(PYTHON) $(SCRIPTS_DIR)/benchmark.py --suite $(BENCH_SUITE) --model $(MODEL) --iterations $(BENCH_N)
+benchmark: ## Run benchmarks (BENCH_MODE=latency|savings)
+	$(PYTHON) $(SCRIPTS_DIR)/benchmark.py --mode $(BENCH_MODE) --suite $(BENCH_SUITE) --model $(MODEL) --iterations $(BENCH_N)
 
 clean: ## Remove caches and build outputs
 	rm -rf dist/ build/ */dist/ */build/ *.egg-info */*.egg-info .eggs/

@@ -113,7 +113,8 @@ Local `scripts/benchmark.py --suite estimator` measures latency, not dollar savi
 | Chat stub → `estimate` (Sonnet) | 128 | 128 | 0% (measure only) |
 | Repeat system block → `get_cache_hints_tool` | 3 100 | 2 048 cached segment | ~34% *addressable* |
 
-Run: `python scripts/benchmark.py --suite estimator --iterations 20`.
+Run latency: `python scripts/benchmark.py --mode latency --suite estimator --iterations 20`.  
+Reproducible savings proof: `python scripts/benchmark.py --mode savings` (writes [BENCHMARK.md](BENCHMARK.md) and `benchmark_results.json`; JSON is gitignored by default).
 
 ## Architecture
 
