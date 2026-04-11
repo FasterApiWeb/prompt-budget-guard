@@ -51,6 +51,7 @@ jobs:
         run: |
           cd vscode-extension
           npm ci
+          npm run compile
           npm run lint
 
   test:

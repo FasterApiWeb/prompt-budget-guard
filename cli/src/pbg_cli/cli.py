@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import csv
 import difflib
+import importlib.resources
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -24,6 +26,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from pbg_cli.dashboard_data import write_dashboard_data
 from prompt_budget_guard import __version__ as core_version
 from prompt_budget_guard.compressor import PromptCompressor, Strategy
 from prompt_budget_guard.estimator import TokenEstimator
@@ -37,6 +40,13 @@ MODEL_ALIASES: Final[dict[str, str]] = {
     "haiku": "haiku",
     "sonnet": "sonnet",
     "opus": "opus",
+}
+
+# Full ids for TokenEstimator / pricing.toml
+MODEL_IDS: Final[dict[str, str]] = {
+    "haiku": "claude-haiku-4-5",
+    "sonnet": "claude-sonnet-4-6",
+    "opus": "claude-opus-4-6",
 }
 
 
@@ -55,6 +65,75 @@ def _tracker() -> UsageTracker:
 
 def _fmt_money(x: float) -> str:
     return f"${x:.4f}"
+
+
+def _estimate_json_payload(
+    text: str,
+    model_key: str,
+) -> dict[str, Any]:
+    fam = _resolve_model(model_key)
+    model_id = MODEL_IDS[fam]
+    est = TokenEstimator(model=model_id)
+    r = est.estimate(text, model_id)
+    level = "warning" if r.warning_level == "warn" else r.warning_level
+    return {
+        "tokens": r.token_count,
+        "cost_usd": r.cost_usd,
+        "window_pct": r.window_pct,
+        "warning_level": level,
+        "model": r.model,
+        "context_limit": r.context_limit,
+    }
+
+
+def _estimate_compare_json(text: str) -> dict[str, Any]:
+    """Haiku / Sonnet / Opus comparison for editor hovers."""
+    rows: list[dict[str, Any]] = []
+    for fam, model_id in MODEL_IDS.items():
+        est = TokenEstimator(model=model_id)
+        r = est.estimate(text, model_id)
+        wl = "warning" if r.warning_level == "warn" else r.warning_level
+        rows.append(
+            {
+                "family": fam,
+                "model": r.model,
+                "tokens": r.token_count,
+                "cost_usd": r.cost_usd,
+                "window_pct": r.window_pct,
+                "warning_level": wl,
+            }
+        )
+    return {"models": rows}
+
+
+def _budget_status_json(tracker: UsageTracker, project: str) -> dict[str, Any]:
+    """Daily token budget consumption for VS Code alerts."""
+    now = datetime.now(tz=UTC)
+    start_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    summ = tracker.summarize(project=project, since=start_today)
+    row = tracker._conn.execute(
+        "SELECT limit_tokens, limit_usd FROM budgets WHERE period = 'daily' AND project = ?",
+        (project,),
+    ).fetchone()
+    limit_tok = int(row["limit_tokens"]) if row else 0
+    limit_usd = float(row["limit_usd"]) if row else 0.0
+    used_tok = summ.total_tokens
+    used_usd = float(summ.total_cost_usd)
+    pct_used = (used_tok / limit_tok * 100.0) if limit_tok > 0 else 0.0
+    over_budget = limit_tok > 0 and used_tok > limit_tok
+    remaining_usd = max(0.0, limit_usd - used_usd) if limit_usd > 0 else 0.0
+    return {
+        "project": project,
+        "pct_used": round(pct_used, 4),
+        "used_tokens": used_tok,
+        "limit_tokens": limit_tok,
+        "used_usd": round(used_usd, 8),
+        "spend_usd_today": round(used_usd, 8),
+        "limit_usd": limit_usd,
+        "remaining_usd": round(remaining_usd, 8),
+        "over_budget": over_budget,
+        "daily_token_budget": limit_tok,
+    }
 
 
 def _window_bar(pct: float | None, width: int = 24) -> Text:
@@ -90,8 +169,9 @@ def main() -> None:
 @click.argument("prompt", required=False, default="")
 @click.option("--model", type=click.Choice(["haiku", "sonnet", "opus"]), default="sonnet")
 @click.option("--compare", is_flag=True, help="Show Haiku / Sonnet / Opus side-by-side.")
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON on stdout.")
 @click.option("--dry-run", is_flag=True, help="Print plan only (same output, no side effects).")
-def estimate_cmd(prompt: str, model: str, compare: bool, dry_run: bool) -> None:
+def estimate_cmd(prompt: str, model: str, compare: bool, as_json: bool, dry_run: bool) -> None:
     """Estimate tokens and cost for PROMPT (stdin if empty and tty redirected)."""
     _ = dry_run
     text = prompt
@@ -101,6 +181,9 @@ def estimate_cmd(prompt: str, model: str, compare: bool, dry_run: bool) -> None:
         raise click.UsageError("Provide PROMPT or pipe text on stdin.")
 
     if compare:
+        if as_json:
+            click.echo(json.dumps(_estimate_compare_json(text), indent=2))
+            return
         table = Table(title="Model comparison (same prompt)", box=box.ROUNDED)
         table.add_column("Model", style="cyan")
         table.add_column("Tokens", justify="right")
@@ -108,8 +191,9 @@ def estimate_cmd(prompt: str, model: str, compare: bool, dry_run: bool) -> None:
         table.add_column("Window", justify="left")
 
         for fam in ("haiku", "sonnet", "opus"):
-            est = TokenEstimator(model=fam)
-            r = est.estimate(text, fam)
+            model_id = MODEL_IDS[fam]
+            est = TokenEstimator(model=model_id)
+            r = est.estimate(text, model_id)
             util = r.utilization_pct
             pct_display = util * 100 if util is not None else None
             bar = _window_bar(pct_display / 100.0 if pct_display is not None else None)
@@ -123,8 +207,12 @@ def estimate_cmd(prompt: str, model: str, compare: bool, dry_run: bool) -> None:
         return
 
     fam = _resolve_model(model)
-    est = TokenEstimator(model=fam)
-    r = est.estimate(text, fam)
+    if as_json:
+        click.echo(json.dumps(_estimate_json_payload(text, fam), indent=2))
+        return
+    model_id = MODEL_IDS[fam]
+    est = TokenEstimator(model=model_id)
+    r = est.estimate(text, model_id)
     console.print(f"model={r.model}  tokens={r.token_count}  encoding={r.encoding_name}")
     console.print(f"cost (est.)={_fmt_money(r.cost_usd)}  context={r.context_limit}")
     util = r.utilization_pct
@@ -154,7 +242,7 @@ def pack_cmd(
     if not files and not pin:
         raise click.UsageError("Provide FILES and/or --pin.")
     fam = _resolve_model(model)
-    packer = FileContextPacker(model=fam)
+    packer = FileContextPacker(model=MODEL_IDS[fam])
     ordered: list[Path] = []
     seen: set[Path] = set()
     for p in pin:
@@ -190,7 +278,7 @@ def compress_cmd(prompt: str, show_diff: bool, target_tokens: int | None) -> Non
         text = sys.stdin.read()
     if not text.strip():
         raise click.UsageError("Provide PROMPT or pipe on stdin.")
-    est = TokenEstimator(model="sonnet")
+    est = TokenEstimator(model=MODEL_IDS["sonnet"])
     n = est.count_tokens(text)
     target = target_tokens if target_tokens is not None else max(256, n // 2)
     pc = PromptCompressor(
@@ -211,48 +299,73 @@ def compress_cmd(prompt: str, show_diff: bool, target_tokens: int | None) -> Non
 
 
 @main.command("dashboard")
-@click.option("--port", default=8080, show_default=True)
-def dashboard_cmd(port: int) -> None:
-    """Serve a minimal HTML usage dashboard on PORT."""
+@click.option(
+    "--data-dir",
+    type=click.Path(path_type=Path),
+    default=".",
+    show_default=True,
+    help="Directory for dashboard_data.json and dashboard.html.",
+)
+@click.option(
+    "--port",
+    default=8080,
+    show_default=True,
+    help="Port for the local preview server.",
+)
+@click.option(
+    "--no-serve",
+    is_flag=True,
+    help="Only write dashboard_data.json and dashboard.html; do not start HTTP.",
+)
+@click.option("--no-open", is_flag=True, help="Do not open a browser when serving.")
+def dashboard_cmd(
+    data_dir: Path,
+    port: int,
+    no_serve: bool,
+    no_open: bool,
+) -> None:
+    """Write dashboard_data.json + static dashboard.html; optionally serve locally."""
+    data_dir = data_dir.resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
     tracker = _tracker()
-    rows = tracker.get_records(limit=500)
+    json_path = data_dir / "dashboard_data.json"
+    html_path = data_dir / "dashboard.html"
+    write_dashboard_data(tracker, str(json_path))
 
-    def rows_html() -> str:
-        parts = [
-            "<table border='1' cellpadding='6' cellspacing='0'>",
-            "<tr><th>Time</th><th>Model</th><th>Project</th><th>In</th><th>Out</th><th>Cost</th><th>Surface</th></tr>",
-        ]
-        for r in rows:
-            parts.append(
-                "<tr>"
-                f"<td>{r.timestamp}</td>"
-                f"<td>{r.model}</td>"
-                f"<td>{r.project}</td>"
-                f"<td>{r.prompt_tokens}</td>"
-                f"<td>{r.completion_tokens}</td>"
-                f"<td>{_fmt_money(r.cost_usd)}</td>"
-                f"<td>{r.surface}</td>"
-                "</tr>"
-            )
-        parts.append("</table>")
-        return "\n".join(parts)
+    ref = importlib.resources.files("pbg_cli").joinpath("dashboard.html")
+    with importlib.resources.as_file(ref) as bundled:
+        shutil.copy2(bundled, html_path)
 
-    page = (
-        "<!DOCTYPE html><html><head>"
-        '<meta charset="utf-8"/><title>pbg dashboard</title></head>'
-        f"<body><h1>Usage (last {len(rows)} records)</h1>{rows_html()}</body></html>"
-    )
+    console.print(f"Wrote [cyan]{json_path}[/cyan] and [cyan]{html_path}[/cyan]")
+
+    if no_serve:
+        console.print(
+            "Open dashboard.html via a local server (same folder) so Chart.js can fetch JSON.",
+        )
+        return
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            if self.path.startswith("/favicon"):
+            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            if path == "/favicon.ico":
                 self.send_response(404)
                 self.end_headers()
                 return
-            body = page.encode()
+            if path in ("/", "/index.html"):
+                file_path = html_path
+                ctype = "text/html; charset=utf-8"
+            elif path == "/dashboard_data.json":
+                file_path = json_path
+                ctype = "application/json; charset=utf-8"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = file_path.read_bytes()
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
 
@@ -266,11 +379,12 @@ def dashboard_cmd(port: int) -> None:
         import time
 
         time.sleep(0.25)
-        with contextlib.suppress(OSError):
-            webbrowser.open(url)
+        if not no_open:
+            with contextlib.suppress(OSError):
+                webbrowser.open(url)
 
     threading.Thread(target=_open_later, daemon=True).start()
-    console.print(f"Serving dashboard at [link={url}]{url}[/link] (Ctrl+C to stop)")
+    console.print(f"Serving [link={url}]{url}[/link] (Ctrl+C to stop)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -305,23 +419,76 @@ def budget_set(daily: int, project: str) -> None:
     console.print(f"Set daily token budget for project {project!r}: {daily}")
 
 
+@budget_grp.command("check")
+@click.option("--project", default="default", show_default=True)
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON for tooling (VS Code).")
+def budget_check(project: str, as_json: bool) -> None:
+    """Show daily budget consumption vs today's usage."""
+    tr = _tracker()
+    if as_json:
+        click.echo(json.dumps(_budget_status_json(tr, project), indent=2))
+        return
+    st = _budget_status_json(tr, project)
+    console.print(
+        f"project={st['project']}  used={st['used_tokens']} / {st['limit_tokens']} tok  "
+        f"({st['pct_used']:.1f}%)  over_budget={st['over_budget']}",
+    )
+
+
 @main.command("report")
 @click.option("--week", is_flag=True)
 @click.option("--month", is_flag=True)
+@click.option("--today", is_flag=True, help="Since midnight UTC today.")
 @click.option("--project", default=None)
 @click.option("--by-surface", is_flag=True, help="Split totals by cli / vscode / mcp.")
-def report_cmd(week: bool, month: bool, project: str | None, by_surface: bool) -> None:
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON for tooling (VS Code).")
+def report_cmd(
+    week: bool,
+    month: bool,
+    today: bool,
+    project: str | None,
+    by_surface: bool,
+    as_json: bool,
+) -> None:
     """Summarize usage vs budget; exit 1 if over daily token budget."""
-    if week and month:
-        raise click.UsageError("Use only one of --week or --month.")
+    flags = sum(1 for f in (week, month, today) if f)
+    if flags > 1:
+        raise click.UsageError("Use only one of --week, --month, or --today.")
     since: datetime | None = None
     if week:
         since = datetime.now(tz=UTC) - timedelta(days=7)
     elif month:
         since = datetime.now(tz=UTC) - timedelta(days=30)
+    elif today:
+        since = datetime.now(tz=UTC).replace(hour=0, minute=0, second=0, microsecond=0)
 
     tr = _tracker()
     proj = project or "default"
+
+    if as_json:
+        if by_surface:
+            raise click.UsageError("--json cannot be combined with --by-surface.")
+        summary = tr.summarize(project=project, since=since)
+        row = tr._conn.execute(
+            "SELECT limit_tokens, limit_usd FROM budgets WHERE period = 'daily' AND project = ?",
+            (proj,),
+        ).fetchone()
+        limit = int(row["limit_tokens"]) if row else 0
+        limit_usd = float(row["limit_usd"]) if row and row["limit_usd"] is not None else 0.0
+        over = limit > 0 and summary.total_tokens > limit
+        payload = {
+            "project": proj,
+            "since": since.isoformat() if since else None,
+            "spend_usd": round(float(summary.total_cost_usd), 8),
+            "tokens": summary.total_tokens,
+            "records": summary.total_records,
+            "daily_token_budget": limit,
+            "daily_limit_usd": round(limit_usd, 8),
+            "has_daily_budget": limit > 0 or limit_usd > 0,
+            "over_daily_token_budget": over,
+        }
+        click.echo(json.dumps(payload, indent=2))
+        return
 
     if by_surface:
         for label in ("cli", "vscode", "mcp"):
