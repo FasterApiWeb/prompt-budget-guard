@@ -1,14 +1,17 @@
 """Token estimation, cost calculation, and model comparison for LLM prompts.
 
-Pricing is sourced from the LiteLLM upstream pricing JSON and cached on disk
-for 2 days.  The cache is refreshed automatically on first access after it
-expires, or explicitly via :func:`refresh_pricing`.
+Pricing is loaded from ``pricing.toml`` bundled with the package (TOML-backed,
+not hardcoded).  A live refresh from LiteLLM's upstream pricing JSON can be
+triggered via :func:`refresh_pricing`; the result is cached on disk for 2 days
+and used in preference to the TOML baseline when available.
 """
 
 from __future__ import annotations
 
+import importlib.resources
 import json
 import logging
+import tomllib
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -21,29 +24,9 @@ import tiktoken
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Hardcoded fallback pricing (per 1 M tokens, USD)
+# Context window sizes (tokens)
 # ---------------------------------------------------------------------------
 
-PRICING: dict[str, dict[str, float]] = {
-    "haiku": {"in": 0.80, "out": 4.0},
-    "sonnet": {"in": 3.0, "out": 15.0},
-    "opus": {"in": 15.0, "out": 75.0},
-}
-
-# Full model name → family for cost lookups
-_MODEL_FAMILY: dict[str, str] = {
-    "claude-haiku-4-5-20251001": "haiku",
-    "claude-3-5-haiku-20241022": "haiku",
-    "claude-3-haiku-20240307": "haiku",
-    "claude-sonnet-4-6": "sonnet",
-    "claude-3-5-sonnet-20241022": "sonnet",
-    "claude-3-5-sonnet-20240620": "sonnet",
-    "claude-3-sonnet-20240229": "sonnet",
-    "claude-opus-4-6": "opus",
-    "claude-3-opus-20240229": "opus",
-}
-
-# Context window sizes (tokens)
 CONTEXT_WINDOWS: dict[str, int] = {
     "claude-haiku-4-5-20251001": 200_000,
     "claude-3-5-haiku-20241022": 200_000,
@@ -64,7 +47,30 @@ CONTEXT_WINDOWS: dict[str, int] = {
 }
 
 # ---------------------------------------------------------------------------
-# Pricing cache constants
+# TOML-backed base pricing
+# ---------------------------------------------------------------------------
+
+
+def _load_toml_pricing() -> dict[str, dict[str, float]]:
+    """Load the base pricing table from the ``pricing.toml`` file bundled with
+    the package.
+
+    Returns:
+        Dict mapping model family name to ``{"in": float, "out": float}`` where
+        all values are USD per 1 million tokens.
+    """
+    ref = importlib.resources.files("prompt_budget_guard").joinpath("pricing.toml")
+    with importlib.resources.as_file(ref) as path:
+        with open(path, "rb") as fh:
+            data: dict[str, Any] = tomllib.load(fh)
+    return {name: dict(costs) for name, costs in data["models"].items()}
+
+
+#: Base pricing loaded from the bundled TOML file at module import time.
+PRICING: dict[str, dict[str, float]] = _load_toml_pricing()
+
+# ---------------------------------------------------------------------------
+# Live pricing cache constants
 # ---------------------------------------------------------------------------
 
 _PRICING_CACHE_PATH: Path = (
@@ -75,7 +81,6 @@ _LITELLM_PRICING_URL: str = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/"
     "model_prices_and_context_window.json"
 )
-
 
 # ---------------------------------------------------------------------------
 # Cache helpers
@@ -131,7 +136,6 @@ def _parse_litellm_pricing(raw: dict[str, Any]) -> dict[str, dict[str, float]]:
         Pricing dict keyed by both full model name and family name.
     """
     pricing: dict[str, dict[str, float]] = {}
-
     for model_name, attrs in raw.items():
         if not isinstance(attrs, dict):
             continue
@@ -139,14 +143,13 @@ def _parse_litellm_pricing(raw: dict[str, Any]) -> dict[str, dict[str, float]]:
             continue
         if not model_name.startswith("claude"):
             continue
-
         in_m = float(attrs["input_cost_per_token"]) * 1_000_000
-        out_key = "output_cost_per_token"
-        out_m = float(attrs.get(out_key, attrs["input_cost_per_token"])) * 1_000_000
+        out_m = (
+            float(attrs.get("output_cost_per_token", attrs["input_cost_per_token"]))
+            * 1_000_000
+        )
         pricing[model_name] = {"in": round(in_m, 4), "out": round(out_m, 4)}
 
-    # Build family-level entries from the newest model in each family.
-    # A later model has a lexicographically larger date suffix, so max() works.
     family_latest: dict[str, str] = {}
     for model_name in pricing:
         lower = model_name.lower()
@@ -159,7 +162,6 @@ def _parse_litellm_pricing(raw: dict[str, Any]) -> dict[str, dict[str, float]]:
     for family, latest_name in family_latest.items():
         result[family] = pricing[latest_name]
     result.update(pricing)
-
     return result
 
 
@@ -171,9 +173,6 @@ def _parse_litellm_pricing(raw: dict[str, Any]) -> dict[str, dict[str, float]]:
 def refresh_pricing(*, force: bool = False) -> dict[str, dict[str, float]]:
     """Fetch the latest Claude pricing from LiteLLM and update the on-disk cache.
 
-    This is the explicit "run the job now" entry-point.  The automatic path is
-    :func:`get_pricing`, which calls this when the cache is stale.
-
     Args:
         force: Re-fetch and overwrite even if the cache is still fresh.
 
@@ -183,8 +182,8 @@ def refresh_pricing(*, force: bool = False) -> dict[str, dict[str, float]]:
 
     Note:
         On network failure the function logs a warning and returns whichever of
-        (stale cache, :data:`PRICING` fallback) is available, so callers always
-        receive a usable result.
+        (stale cache, TOML :data:`PRICING` fallback) is available, so callers
+        always receive a usable result.
     """
     if not force:
         cache = _load_pricing_cache()
@@ -192,7 +191,6 @@ def refresh_pricing(*, force: bool = False) -> dict[str, dict[str, float]]:
             return cache["pricing"]  # type: ignore[return-value]
 
     logger.info("Fetching latest pricing from %s", _LITELLM_PRICING_URL)
-
     try:
         req = urllib.request.Request(
             _LITELLM_PRICING_URL,
@@ -202,12 +200,9 @@ def refresh_pricing(*, force: bool = False) -> dict[str, dict[str, float]]:
             raw: dict[str, Any] = json.loads(resp.read().decode())
 
         pricing = _parse_litellm_pricing(raw)
-
-        # Guarantee all three baseline families are always present
         for family, costs in PRICING.items():
             pricing.setdefault(family, costs)
 
-        # Persist
         _PRICING_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
         cache_data: dict[str, Any] = {
             "updated_at": datetime.now(tz=timezone.utc).isoformat(),
@@ -217,11 +212,15 @@ def refresh_pricing(*, force: bool = False) -> dict[str, dict[str, float]]:
         with _PRICING_CACHE_PATH.open("w") as fh:
             json.dump(cache_data, fh, indent=2)
 
-        logger.info("Pricing cache updated (%d models) at %s", len(pricing), _PRICING_CACHE_PATH)
+        logger.info(
+            "Pricing cache updated (%d models) at %s", len(pricing), _PRICING_CACHE_PATH
+        )
         return pricing
 
     except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
-        logger.warning("Pricing fetch failed (%s). Falling back to cached/hardcoded data.", exc)
+        logger.warning(
+            "Pricing fetch failed (%s). Falling back to cached/TOML data.", exc
+        )
         cache = _load_pricing_cache()
         if cache is not None:
             return cache["pricing"]  # type: ignore[return-value]
@@ -230,10 +229,6 @@ def refresh_pricing(*, force: bool = False) -> dict[str, dict[str, float]]:
 
 def get_pricing() -> dict[str, dict[str, float]]:
     """Return current pricing, auto-refreshing the cache if it is stale (>2 days).
-
-    On the first call after the TTL expires the cache is transparently updated
-    from the upstream LiteLLM JSON.  On network failure the stale cache (or the
-    hardcoded :data:`PRICING` constant) is used so the library works offline.
 
     Returns:
         Pricing dict keyed by model family and full model name.
@@ -248,6 +243,17 @@ def get_pricing() -> dict[str, dict[str, float]]:
 
 
 # ---------------------------------------------------------------------------
+# Warning-level thresholds
+# ---------------------------------------------------------------------------
+
+# Checked in descending order; first match wins.
+_WARNING_THRESHOLDS: tuple[tuple[float, str], ...] = (
+    (90.0, "critical"),
+    (70.0, "warn"),
+    (0.0, "ok"),
+)
+
+# ---------------------------------------------------------------------------
 # EstimateResult
 # ---------------------------------------------------------------------------
 
@@ -256,17 +262,30 @@ def get_pricing() -> dict[str, dict[str, float]]:
 class EstimateResult:
     """The result of a single token-count and cost estimation."""
 
-    tokens: int
-    """Number of tokens in the prompt according to the cl100k_base tokeniser."""
+    tokens_in: int
+    """Total input tokens counted from the prompt plus any context messages."""
+
+    tokens_out_est: int
+    """Heuristic estimate of output tokens (default: 20 % of *tokens_in*)."""
 
     cost_usd: float
-    """Estimated input-only cost in USD at the model's current per-token rate."""
+    """Estimated combined input+output cost in USD at the model's current rates."""
 
     window_pct: float
-    """Percentage of the model's context window consumed by this prompt (0–100)."""
+    """Percentage of the model's context window consumed by *tokens_in* (0–100)."""
 
     model: str
     """The model identifier used for the estimate."""
+
+    warning_level: str
+    """Severity level based on context-window utilisation.
+
+    One of:
+
+    * ``"ok"``       – *window_pct* < 70 %
+    * ``"warn"``     – 70 % ≤ *window_pct* < 90 %
+    * ``"critical"`` – *window_pct* ≥ 90 %
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -275,70 +294,116 @@ class EstimateResult:
 
 
 class TokenEstimator:
-    """Estimates token counts and USD input costs for arbitrary prompts.
+    """Estimate token counts, costs, and context-window utilisation for LLM prompts.
 
-    Pricing data is fetched from LiteLLM's community-maintained pricing JSON
-    and cached on disk for 2 days.  A manual refresh is available via
-    :func:`refresh_pricing`.
+    Pricing is loaded from ``pricing.toml`` (TOML-backed, not hardcoded) and
+    supplemented by a live-refresh cache from LiteLLM.
 
     Example::
 
         estimator = TokenEstimator()
-        result = estimator.estimate("Summarise this document…", model="claude-sonnet-4-6")
-        print(f"{result.tokens} tokens, ${result.cost_usd:.6f}, {result.window_pct:.2f}% of window")
+        result = estimator.estimate(
+            "Summarise this document…",
+            model="claude-sonnet-4-6",
+        )
+        print(f"{result.tokens_in} tokens | ${result.cost_usd:.6f} | {result.warning_level}")
 
-        comparison = estimator.compare_models("Hello, world!")
-        for model, r in comparison.items():
-            print(model, r.cost_usd)
+        all_models = estimator.compare_all_models("Hello, world!")
+        for name, r in all_models.items():
+            print(name, r.cost_usd, r.warning_level)
     """
 
-    def __init__(self, *, encoding: str = "cl100k_base") -> None:
+    def __init__(
+        self,
+        *,
+        encoding: str = "cl100k_base",
+        output_ratio: float = 0.20,
+    ) -> None:
         """
         Args:
-            encoding: The tiktoken encoding name used for token counting.
-                ``cl100k_base`` is a good approximation for Claude models.
+            encoding: The tiktoken encoding used for token counting.
+                ``cl100k_base`` is a good approximation for Claude and GPT-4 models.
+            output_ratio: Fraction of *tokens_in* used to produce
+                :attr:`~EstimateResult.tokens_out_est`.  Defaults to ``0.20``
+                (20 % of input).
         """
         self._enc: tiktoken.Encoding = tiktoken.get_encoding(encoding)
+        self.output_ratio = output_ratio
 
-    def estimate(self, prompt: str, model: str) -> EstimateResult:
-        """Estimate the token count and input cost for *prompt* on *model*.
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def estimate(
+        self,
+        prompt: str,
+        model: str,
+        context_messages: list[dict[str, str]] | None = None,
+    ) -> EstimateResult:
+        """Estimate the token count and input+output cost for *prompt* on *model*.
 
         Args:
             prompt: The raw prompt text to analyse.
             model: A full model identifier (e.g. ``"claude-sonnet-4-6"``) or a
                 family alias (``"sonnet"``, ``"haiku"``, ``"opus"``).
+            context_messages: Optional list of prior conversation messages in the
+                format ``[{"role": "user", "content": "…"}]``.  Each message's
+                ``role`` and ``content`` tokens are added to *tokens_in* along
+                with a 4-token per-message overhead for role framing.
 
         Returns:
-            :class:`EstimateResult` containing token count, estimated input cost
-            in USD, and context window utilisation as a percentage.
+            :class:`EstimateResult` with token counts, estimated cost in USD,
+            context-window utilisation, and a warning level.
         """
-        tokens = len(self._enc.encode(prompt))
+        tokens_in = len(self._enc.encode(prompt))
+
+        if context_messages:
+            for msg in context_messages:
+                tokens_in += len(self._enc.encode(msg.get("content", "")))
+                tokens_in += len(self._enc.encode(msg.get("role", "")))
+                tokens_in += 4  # per-message framing overhead
+
+        tokens_out_est = max(1, int(tokens_in * self.output_ratio))
+
         pricing = get_pricing()
         costs = self._resolve_costs(model, pricing)
-        cost_usd = (tokens / 1_000_000) * costs["in"]
-        window = CONTEXT_WINDOWS.get(model) or self._infer_window(model)
-        window_pct = round(tokens / window * 100, 4) if window else 0.0
-
-        return EstimateResult(
-            tokens=tokens,
-            cost_usd=round(cost_usd, 8),
-            window_pct=window_pct,
-            model=model,
+        cost_usd = round(
+            (tokens_in / 1_000_000) * costs["in"]
+            + (tokens_out_est / 1_000_000) * costs["out"],
+            8,
         )
 
-    def compare_models(self, prompt: str) -> dict[str, EstimateResult]:
-        """Compare token count, cost, and window usage across all known Claude models.
+        window = CONTEXT_WINDOWS.get(model) or self._infer_window(model)
+        window_pct = round(tokens_in / window * 100, 4) if window else 0.0
+
+        warning_level = "ok"
+        for threshold, level in _WARNING_THRESHOLDS:
+            if window_pct >= threshold:
+                warning_level = level
+                break
+
+        return EstimateResult(
+            tokens_in=tokens_in,
+            tokens_out_est=tokens_out_est,
+            cost_usd=cost_usd,
+            window_pct=window_pct,
+            model=model,
+            warning_level=warning_level,
+        )
+
+    def compare_all_models(self, prompt: str) -> dict[str, EstimateResult]:
+        """Compare token count, cost, and window usage across all known models.
 
         Runs :meth:`estimate` for every model present in the current pricing
-        table, which includes both family-level keys (``"sonnet"``) and full
-        model names (``"claude-sonnet-4-6"``).
+        table, including both family-level keys (``"sonnet"``) and full model
+        names (``"claude-sonnet-4-6"``).
 
         Args:
             prompt: The prompt text to compare across models.
 
         Returns:
             Dict mapping each model/family name to its :class:`EstimateResult`.
-            Models that cannot be priced are silently skipped.
+            Models whose pricing cannot be resolved are silently skipped.
         """
         pricing = get_pricing()
         results: dict[str, EstimateResult] = {}
@@ -346,7 +411,9 @@ class TokenEstimator:
             try:
                 results[model_name] = self.estimate(prompt, model_name)
             except Exception as exc:
-                logger.debug("Skipping model %r during compare_models: %s", model_name, exc)
+                logger.debug(
+                    "Skipping model %r in compare_all_models: %s", model_name, exc
+                )
         return results
 
     def count_tokens(self, text: str) -> int:
@@ -366,11 +433,13 @@ class TokenEstimator:
 
     @staticmethod
     def _resolve_costs(
-        model: str, pricing: dict[str, dict[str, float]]
+        model: str,
+        pricing: dict[str, dict[str, float]],
     ) -> dict[str, float]:
         """Look up per-1M-token costs for *model*.
 
         Resolution order:
+
         1. Exact key match in *pricing*.
         2. Family substring match (``"haiku"``, ``"sonnet"``, ``"opus"``).
         3. Sonnet pricing as a safe default.
@@ -392,7 +461,7 @@ class TokenEstimator:
 
     @staticmethod
     def _infer_window(model: str) -> int:
-        """Guess the context window size for an unrecognised *model* name.
+        """Guess the context window for an unrecognised *model* name.
 
         Args:
             model: Model identifier not present in :data:`CONTEXT_WINDOWS`.
