@@ -27,6 +27,11 @@ dependencies = [
     "anthropic>=0.36",
     "fastmcp>=2.0",
     "tree-sitter>=0.23",
+    "tree-sitter-python>=0.23",
+    "tree-sitter-javascript>=0.23",
+    "tree-sitter-typescript>=0.23",
+    "tree-sitter-go>=0.23",
+    "tree-sitter-rust>=0.23",
     "sqlite-utils>=3.36",
 ]
 
