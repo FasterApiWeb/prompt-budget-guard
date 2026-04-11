@@ -41,9 +41,9 @@
         },
         "pbg.dailyBudget": {
           "type": "number",
-          "default": 0,
+          "default": 5,
           "minimum": 0,
-          "description": "Optional daily spend cap in USD for the status bar denominator (0 = derive from pbg DB token budget only)."
+          "description": "Daily spend cap in USD for the status bar denominator (use 0 to show spend without a cap unless the DB has a USD limit)."
         },
         "pbg.showGutter": {
           "type": "boolean",

@@ -1,0 +1,44 @@
+name: Bug report
+description: Something is broken
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      description: Where does the bug show up?
+      options:
+        - core (prompt_budget_guard)
+        - CLI (pbg)
+        - VS Code extension
+        - MCP (pbg serve / FastMCP)
+        - CI / packaging
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: e.g. prompt-budget-guard 0.1.0, pbg 0.2.0, git SHA
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands or UI clicks
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
