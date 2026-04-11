@@ -325,6 +325,8 @@ class UsageTracker:
         *,
         limit: int | None = None,
         model: str | None = None,
+        project: str | None = None,
+        surface: Surface | str | None = None,
         session_id: str | None = None,
         since: datetime | None = None,
     ) -> list[UsageRecord]:
@@ -333,13 +335,21 @@ class UsageTracker:
         Args:
             limit: Maximum number of records to return.  ``None`` returns all.
             model: Filter to an exact model identifier.
+            project: Filter to a project label.
+            surface: Filter to ``cli``, ``vscode``, or ``mcp``.
             session_id: Filter to a specific session label.
             since: Inclusive lower-bound on the record timestamp.
 
         Returns:
             List of :class:`UsageRecord` instances.
         """
-        clauses, params = self._build_clauses(model=model, session_id=session_id, since=since)
+        clauses, params = self._build_clauses(
+            model=model,
+            project=project,
+            surface=surface,
+            session_id=session_id,
+            since=since,
+        )
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         lim = f"LIMIT {limit:d}" if limit is not None else ""
         rows = self._conn.execute(
@@ -352,6 +362,8 @@ class UsageTracker:
         self,
         *,
         model: str | None = None,
+        project: str | None = None,
+        surface: Surface | str | None = None,
         session_id: str | None = None,
         since: datetime | None = None,
     ) -> UsageSummary:
@@ -359,13 +371,21 @@ class UsageTracker:
 
         Args:
             model: Filter to an exact model identifier.
+            project: Filter to a project label.
+            surface: Filter to ``cli``, ``vscode``, or ``mcp``.
             session_id: Filter to a specific session label.
             since: Inclusive lower-bound on the record timestamp.
 
         Returns:
             :class:`UsageSummary` with totals, averages, and period bounds.
         """
-        clauses, params = self._build_clauses(model=model, session_id=session_id, since=since)
+        clauses, params = self._build_clauses(
+            model=model,
+            project=project,
+            surface=surface,
+            session_id=session_id,
+            since=since,
+        )
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         row = self._conn.execute(
             f"""
@@ -458,6 +478,8 @@ class UsageTracker:
         self,
         *,
         model: str | None,
+        project: str | None = None,
+        surface: Surface | str | None = None,
         session_id: str | None,
         since: datetime | None,
     ) -> tuple[list[str], list[object]]:
@@ -466,6 +488,12 @@ class UsageTracker:
         if model is not None:
             clauses.append("model = ?")
             params.append(model)
+        if project is not None:
+            clauses.append("project = ?")
+            params.append(project)
+        if surface is not None:
+            clauses.append("surface = ?")
+            params.append(str(surface))
         if session_id is not None:
             clauses.append("session_id = ?")
             params.append(session_id)
