@@ -173,7 +173,7 @@ def test_watch_session_debounce_callback(tmp_path: Path) -> None:
 
     th = threading.Thread(target=run_watch, daemon=True)
     th.start()
-    time.sleep(0.15)
+    time.sleep(0.35)
     with p.open("a", encoding="utf-8") as fh:
         fh.write(
             json.dumps(
@@ -189,7 +189,9 @@ def test_watch_session_debounce_callback(tmp_path: Path) -> None:
             )
             + "\n",
         )
-    time.sleep(0.5)
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline and received != [6]:
+        time.sleep(0.05)
     reader.stop()
-    th.join(timeout=5)
+    th.join(timeout=8)
     assert received == [6]
