@@ -1,46 +1,461 @@
-"""CLI entry points for prompt-budget-guard."""
+"""pbg — Prompt Budget Guard CLI (Click)."""
 
 from __future__ import annotations
 
+import contextlib
+import csv
+import difflib
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+import webbrowser
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any, Final
 
 import click
+from rich import box
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
 
+from prompt_budget_guard import __version__ as core_version
+from prompt_budget_guard.compressor import PromptCompressor, Strategy
 from prompt_budget_guard.estimator import TokenEstimator
 from prompt_budget_guard.packer import ContextPacker as FileContextPacker
+from prompt_budget_guard.tracker import UsageTracker
+
+console = Console()
+
+PBG_DB_ENV: Final[str] = "PBG_DB"
+MODEL_ALIASES: Final[dict[str, str]] = {
+    "haiku": "haiku",
+    "sonnet": "sonnet",
+    "opus": "opus",
+}
+
+
+def _repo_root() -> Path:
+    # cli/src/pbg_cli/cli.py -> repo root
+    return Path(__file__).resolve().parents[3]
+
+
+def _db_path() -> str:
+    return os.environ.get(PBG_DB_ENV, "usage.db")
+
+
+def _tracker() -> UsageTracker:
+    return UsageTracker(_db_path())
+
+
+def _fmt_money(x: float) -> str:
+    return f"${x:.4f}"
+
+
+def _window_bar(pct: float | None, width: int = 24) -> Text:
+    if pct is None:
+        return Text("n/a", style="dim")
+    p = max(0.0, min(100.0, pct * 100 if pct <= 1.0 else pct))
+    filled = round(p / 100.0 * width)
+    bar = "█" * filled + "░" * (width - filled)
+    if p < 50:
+        style = "green"
+    elif p < 80:
+        style = "yellow"
+    else:
+        style = "red"
+    return Text(f"{bar} {p:.1f}%", style=style)
+
+
+def _resolve_model(name: str) -> str:
+    key = name.lower().strip()
+    if key not in MODEL_ALIASES:
+        allowed = ", ".join(MODEL_ALIASES)
+        raise click.BadParameter(f"expected one of: {allowed}", param_hint="--model")
+    return MODEL_ALIASES[key]
 
 
 @click.group()
-@click.version_option(version="0.1.0", prog_name="pbg")
+@click.version_option(version="0.2.0", prog_name="pbg")
 def main() -> None:
-    """Prompt budget guard — token estimates and context packing."""
+    """Prompt Budget Guard — tokens, cost, pack, compress, usage."""
 
 
 @main.command("estimate")
-@click.argument("text", required=False, default="")
-@click.option("--file", "file_path", type=click.Path(path_type=Path), help="Read text from file.")
-@click.option("--model", default="gpt-4o", show_default=True)
-def estimate_cmd(text: str, file_path: Path | None, model: str) -> None:
-    """Estimate token count for text or a file."""
-    body = file_path.read_text(encoding="utf-8") if file_path is not None else text
-    est = TokenEstimator(model=model)
-    r = est.estimate(body)
-    click.echo(f"model={r.model} tokens={r.token_count} encoding={r.encoding_name}")
+@click.argument("prompt", required=False, default="")
+@click.option("--model", type=click.Choice(["haiku", "sonnet", "opus"]), default="sonnet")
+@click.option("--compare", is_flag=True, help="Show Haiku / Sonnet / Opus side-by-side.")
+@click.option("--dry-run", is_flag=True, help="Print plan only (same output, no side effects).")
+def estimate_cmd(prompt: str, model: str, compare: bool, dry_run: bool) -> None:
+    """Estimate tokens and cost for PROMPT (stdin if empty and tty redirected)."""
+    _ = dry_run
+    text = prompt
+    if not text and not sys.stdin.isatty():
+        text = sys.stdin.read()
+    if not text.strip():
+        raise click.UsageError("Provide PROMPT or pipe text on stdin.")
+
+    if compare:
+        table = Table(title="Model comparison (same prompt)", box=box.ROUNDED)
+        table.add_column("Model", style="cyan")
+        table.add_column("Tokens", justify="right")
+        table.add_column("Cost (est.)", justify="right")
+        table.add_column("Window", justify="left")
+
+        for fam in ("haiku", "sonnet", "opus"):
+            est = TokenEstimator(model=fam)
+            r = est.estimate(text, fam)
+            util = r.utilization_pct
+            pct_display = util * 100 if util is not None else None
+            bar = _window_bar(pct_display / 100.0 if pct_display is not None else None)
+            table.add_row(
+                fam.title(),
+                str(r.token_count),
+                _fmt_money(r.cost_usd),
+                bar,
+            )
+        console.print(table)
+        return
+
+    fam = _resolve_model(model)
+    est = TokenEstimator(model=fam)
+    r = est.estimate(text, fam)
+    console.print(f"model={r.model}  tokens={r.token_count}  encoding={r.encoding_name}")
+    console.print(f"cost (est.)={_fmt_money(r.cost_usd)}  context={r.context_limit}")
+    util = r.utilization_pct
+    pct = util * 100 if util is not None else None
+    console.print(_window_bar(pct / 100.0 if pct is not None else None))
 
 
 @main.command("pack")
-@click.argument("paths", nargs=-1, type=click.Path(exists=True, path_type=Path))
-@click.option("--query", required=True, help="Relevance query for BM25 ranking.")
+@click.argument("files", nargs=-1, type=click.Path(exists=True, path_type=Path))
 @click.option("--budget", type=int, required=True, help="Token budget.")
-@click.option("--model", default="gpt-4o", show_default=True)
-def pack_cmd(paths: tuple[Path, ...], query: str, budget: int, model: str) -> None:
-    """Pack files into a token budget (prints included paths)."""
-    if not paths:
-        raise click.UsageError("Provide at least one file path.")
-    packer = FileContextPacker(model=model)
-    result = packer.pack(list(paths), budget_tokens=budget, query=query)
+@click.option("--query", default="", show_default=True, help="BM25 relevance query.")
+@click.option(
+    "--pin",
+    multiple=True,
+    type=click.Path(exists=True, path_type=Path),
+    help="Always include.",
+)
+@click.option("--model", default="sonnet", type=click.Choice(["haiku", "sonnet", "opus"]))
+def pack_cmd(
+    files: tuple[Path, ...],
+    budget: int,
+    query: str,
+    pin: tuple[Path, ...],
+    model: str,
+) -> None:
+    """Pack FILES into --budget tokens (BM25 when --query set)."""
+    if not files and not pin:
+        raise click.UsageError("Provide FILES and/or --pin.")
+    fam = _resolve_model(model)
+    packer = FileContextPacker(model=fam)
+    ordered: list[Path] = []
+    seen: set[Path] = set()
+    for p in pin:
+        rp = p.resolve()
+        if rp not in seen:
+            ordered.append(p)
+            seen.add(rp)
+    for p in files:
+        rp = p.resolve()
+        if rp not in seen:
+            ordered.append(p)
+            seen.add(rp)
+    q = query or " ".join(f.name for f in ordered)
+    pinned = [Path(x) for x in pin]
+    result = packer.pack(ordered, budget_tokens=budget, query=q, pinned=pinned or None)
     for p in result.included:
-        click.echo(p)
+        console.print(str(p))
+
+
+@main.command("compress")
+@click.argument("prompt", required=False, default="")
+@click.option("--show-diff", is_flag=True, help="Show unified diff of compression.")
+@click.option(
+    "--target-tokens",
+    type=int,
+    default=None,
+    help="Max tokens (default: half of input).",
+)
+def compress_cmd(prompt: str, show_diff: bool, target_tokens: int | None) -> None:
+    """Compress PROMPT toward a smaller token footprint."""
+    text = prompt
+    if not text and not sys.stdin.isatty():
+        text = sys.stdin.read()
+    if not text.strip():
+        raise click.UsageError("Provide PROMPT or pipe on stdin.")
+    est = TokenEstimator(model="sonnet")
+    n = est.count_tokens(text)
+    target = target_tokens if target_tokens is not None else max(256, n // 2)
+    pc = PromptCompressor(
+        target_tokens=target,
+        model="claude-sonnet-4-6",
+        strategy=Strategy.ELLIPSIS_MIDDLE,
+    )
+    res = pc.compress(text)
+    if show_diff:
+        diff = difflib.unified_diff(
+            text.splitlines(keepends=True),
+            res.text.splitlines(keepends=True),
+            fromfile="before",
+            tofile="after",
+        )
+        console.print("".join(diff), end="")
+    console.print(res.text)
+
+
+@main.command("dashboard")
+@click.option("--port", default=8080, show_default=True)
+def dashboard_cmd(port: int) -> None:
+    """Serve a minimal HTML usage dashboard on PORT."""
+    tracker = _tracker()
+    rows = tracker.get_records(limit=500)
+
+    def rows_html() -> str:
+        parts = [
+            "<table border='1' cellpadding='6' cellspacing='0'>",
+            "<tr><th>Time</th><th>Model</th><th>Project</th><th>In</th><th>Out</th><th>Cost</th><th>Surface</th></tr>",
+        ]
+        for r in rows:
+            parts.append(
+                "<tr>"
+                f"<td>{r.timestamp}</td>"
+                f"<td>{r.model}</td>"
+                f"<td>{r.project}</td>"
+                f"<td>{r.prompt_tokens}</td>"
+                f"<td>{r.completion_tokens}</td>"
+                f"<td>{_fmt_money(r.cost_usd)}</td>"
+                f"<td>{r.surface}</td>"
+                "</tr>"
+            )
+        parts.append("</table>")
+        return "\n".join(parts)
+
+    page = (
+        "<!DOCTYPE html><html><head>"
+        '<meta charset="utf-8"/><title>pbg dashboard</title></head>'
+        f"<body><h1>Usage (last {len(rows)} records)</h1>{rows_html()}</body></html>"
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path.startswith("/favicon"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = page.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", port), Handler)
+    url = f"http://127.0.0.1:{port}/"
+
+    def _open_later() -> None:
+        import time
+
+        time.sleep(0.25)
+        with contextlib.suppress(OSError):
+            webbrowser.open(url)
+
+    threading.Thread(target=_open_later, daemon=True).start()
+    console.print(f"Serving dashboard at [link={url}]{url}[/link] (Ctrl+C to stop)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+
+
+@main.group("budget")
+def budget_grp() -> None:
+    """Token / spend budgets."""
+
+
+@budget_grp.command("set")
+@click.option("--daily", type=int, required=True, help="Daily token cap (0 = unset).")
+@click.option("--project", default="default", show_default=True)
+def budget_set(daily: int, project: str) -> None:
+    """Store a daily token budget for --project."""
+    tr = _tracker()
+    now = datetime.now(tz=UTC).isoformat()
+    tr._conn.execute(
+        """
+        INSERT INTO budgets (period, project, limit_tokens, limit_usd, created_at)
+        VALUES ('daily', ?, ?, 0.0, ?)
+        ON CONFLICT(project, period) DO UPDATE SET
+            limit_tokens = excluded.limit_tokens,
+            created_at = excluded.created_at
+        """,
+        (project, daily, now),
+    )
+    tr._conn.commit()
+    console.print(f"Set daily token budget for project {project!r}: {daily}")
+
+
+@main.command("report")
+@click.option("--week", is_flag=True)
+@click.option("--month", is_flag=True)
+@click.option("--project", default=None)
+@click.option("--by-surface", is_flag=True, help="Split totals by cli / vscode / mcp.")
+def report_cmd(week: bool, month: bool, project: str | None, by_surface: bool) -> None:
+    """Summarize usage vs budget; exit 1 if over daily token budget."""
+    if week and month:
+        raise click.UsageError("Use only one of --week or --month.")
+    since: datetime | None = None
+    if week:
+        since = datetime.now(tz=UTC) - timedelta(days=7)
+    elif month:
+        since = datetime.now(tz=UTC) - timedelta(days=30)
+
+    tr = _tracker()
+    proj = project or "default"
+
+    if by_surface:
+        for label in ("cli", "vscode", "mcp"):
+            s = tr.summarize(project=project, surface=label, since=since)
+            body = (
+                f"[bold]{label}[/bold]\n"
+                f"records={s.total_records}  tokens={s.total_tokens}  "
+                f"cost={_fmt_money(s.total_cost_usd)}"
+            )
+            console.print(Panel.fit(body))
+        summary = tr.summarize(project=project, since=since)
+    else:
+        summary = tr.summarize(project=project, since=since)
+
+    tot = summary.total_tokens
+    cost = _fmt_money(summary.total_cost_usd)
+    console.print(f"records={summary.total_records}  tokens={tot}  cost={cost}")
+    if summary.period_start:
+        console.print(f"period: {summary.period_start} → {summary.period_end}")
+
+    row = tr._conn.execute(
+        "SELECT limit_tokens FROM budgets WHERE period = 'daily' AND project = ?",
+        (proj,),
+    ).fetchone()
+    limit = int(row["limit_tokens"]) if row else 0
+    over = limit > 0 and summary.total_tokens > limit
+    if limit:
+        console.print(f"daily budget: {limit} tokens  used: {summary.total_tokens}")
+    if over:
+        console.print("[red]Over daily token budget.[/red]")
+        raise SystemExit(1)
+
+
+@main.command("export")
+@click.option("--csv", "as_csv", is_flag=True)
+@click.option("--json", "as_json", is_flag=True)
+@click.option("--since", default=None, help="ISO date YYYY-MM-DD (UTC start of day).")
+def export_cmd(as_csv: bool, as_json: bool, since: str | None) -> None:
+    """Export usage rows to stdout."""
+    if as_csv and as_json:
+        raise click.UsageError("Choose one of --csv or --json.")
+    if not as_csv and not as_json:
+        as_csv = True
+    since_dt: datetime | None = None
+    if since:
+        since_dt = datetime.fromisoformat(since).replace(tzinfo=UTC)
+    tr = _tracker()
+    recs = tr.get_records(since=since_dt)
+
+    if as_json:
+        data = [
+            {
+                "id": r.id,
+                "ts": r.timestamp,
+                "model": r.model,
+                "project": r.project,
+                "tokens_in": r.prompt_tokens,
+                "tokens_out": r.completion_tokens,
+                "cost_usd": r.cost_usd,
+                "surface": r.surface,
+            }
+            for r in recs
+        ]
+        click.echo(json.dumps(data, indent=2))
+        return
+
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["id", "ts", "model", "project", "tokens_in", "tokens_out", "cost_usd", "surface"])
+    for r in recs:
+        w.writerow(
+            [
+                r.id,
+                r.timestamp,
+                r.model,
+                r.project,
+                r.prompt_tokens,
+                r.completion_tokens,
+                r.cost_usd,
+                r.surface,
+            ]
+        )
+    click.echo(buf.getvalue(), nl=False)
+
+
+@main.command("install")
+@click.option(
+    "--claude-code",
+    is_flag=True,
+    help="Also try: pip install claude-code (may not be on PyPI).",
+)
+@click.option("--dry-run", is_flag=True)
+def install_cmd(claude_code: bool, dry_run: bool) -> None:
+    """Install or verify Python dependencies for pbg."""
+    pkgs = ["anthropic", "tiktoken", "fastmcp", "rich", "click"]
+    cmd = [sys.executable, "-m", "pip", "install", *pkgs]
+    if dry_run:
+        console.print("Would run: " + " ".join(cmd))
+        if claude_code:
+            console.print("(would also try: pip install claude-code)")
+        return
+    subprocess.check_call(cmd)
+    core_dir = _repo_root() / "core"
+    if (core_dir / "pyproject.toml").is_file():
+        subprocess.check_call(
+            [sys.executable, "-m", "pip", "install", "-e", str(core_dir)],
+        )
+    if claude_code:
+        try:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "claude-code"])
+        except subprocess.CalledProcessError:
+            msg = (
+                "[yellow]Optional 'claude-code' not on PyPI; see Anthropic install docs.[/yellow]"
+            )
+            console.print(msg)
+
+
+@main.command("serve")
+@click.option("--port", default=3000, show_default=True)
+def serve_cmd(port: int) -> None:
+    """Start the MCP HTTP server (pbg-mcp)."""
+    try:
+        from pbg_mcp.mcp_server import serve
+    except ImportError:
+        raise click.ClickException(
+            "Install pbg-mcp: pip install -e ./mcp (with prompt-budget-guard installed)."
+        ) from None
+    serve(host="0.0.0.0", port=port)
+
+
+@main.command("version")
+def version_cmd() -> None:
+    """Print pbg and library versions."""
+    console.print(f"pbg 0.2.0  |  prompt-budget-guard {core_version}")
 
 
 if __name__ == "__main__":

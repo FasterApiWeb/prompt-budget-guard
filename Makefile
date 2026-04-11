@@ -23,11 +23,11 @@ help: ## Show targets
 	@echo ""
 	@echo "Variables: MODEL=$(MODEL) BENCH_SUITE=$(BENCH_SUITE) BENCH_N=$(BENCH_N)"
 
-install-all: ## Editable install: core (+dev), cli, mcp (no extra pip deps)
+install-all: ## Editable install: core (+dev), cli, mcp
 	$(PIP) install --upgrade pip
 	$(PIP) install -e "$(CORE_DIR)[dev]"
-	$(PIP) install -e "$(CLI_DIR)" --no-deps
-	$(PIP) install -e "$(MCP_DIR)" --no-deps
+	$(PIP) install -e "$(CLI_DIR)"
+	$(PIP) install -e "$(MCP_DIR)"
 
 install-dev: install-all ## Same as install-all + pre-commit hooks
 	pre-commit install --install-hooks

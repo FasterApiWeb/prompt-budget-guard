@@ -8,6 +8,7 @@ Monorepo for token estimation, context packing, usage tracking, and related surf
 |------|-------------|
 | `core/` | Python library `prompt-budget-guard` (`core/src/prompt_budget_guard/`) |
 | `core/pricing.toml` | Model API rates and context windows (see `scripts/update_pricing.py`) |
+| `skills/prompt-budget-guard/` | Claude **Skill** (`SKILL.md`) — zip and upload in Claude / Projects / Claude Code |
 | `cli/` | `pbg` CLI (`pbg-cli`) |
 | `mcp/` | MCP HTTP server (`pbg-mcp`, `pbg-serve`) |
 | `vscode-extension/` | VS Code extension (TypeScript) |
