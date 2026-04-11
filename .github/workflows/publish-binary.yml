@@ -1,5 +1,6 @@
 name: Publish pbg binaries
 
+# Tags: bin-v* or v* (excluding ext-v*)
 on:
   release:
     types: [published]
@@ -8,9 +9,33 @@ permissions:
   contents: write
 
 jobs:
+  gate:
+    name: Tag filter
+    runs-on: ubuntu-latest
+    outputs:
+      ok: ${{ steps.check.outputs.ok }}
+    steps:
+      - id: check
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME:-}"
+          if [[ "$TAG" =~ ^ext-v ]]; then
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skip binaries: extension tag"
+            exit 0
+          fi
+          if [[ "$TAG" =~ ^bin-v ]] || [[ "$TAG" =~ ^v[0-9] ]]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skip binaries: tag $TAG"
+          fi
+
   build:
     name: PyInstaller (${{ matrix.asset }})
     runs-on: ${{ matrix.os }}
+    needs: [gate]
+    if: needs.gate.outputs.ok == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -37,8 +62,15 @@ jobs:
           python -m pip install -e "./core[dev]"
           python -m pip install -e "./cli"
 
+      - name: Savings benchmark gate (Linux only)
+        if: runner.os == 'Linux'
+        run: |
+          python scripts/benchmark.py --mode savings \
+            --min-scenario-pct 25 --min-avg-pct 35 \
+            --json-out benchmark_results.json
+
       - name: Build one-file binary
-        run: python -m PyInstaller cli/pbg.spec --noconfirm
+        run: python -m PyInstaller cli/pbg.spec --distpath dist/ --noconfirm
 
       - name: Stage artifact
         shell: bash
@@ -52,29 +84,74 @@ jobs:
             chmod +x "upload/${{ matrix.asset }}"
           fi
 
-      - name: Upload to release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: upload/${{ matrix.asset }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: SHA256 (per file)
+        run: |
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          up = Path("upload")
+          for p in up.iterdir():
+            if p.is_file() and p.suffix != ".sha256":
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              (up / f"{p.name}.sha256").write_text(f"{digest}  {p.name}\n", encoding="utf-8")
+          PY
 
-  checksums:
-    name: SHA256 checksums
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.asset }}
+          path: |
+            upload/${{ matrix.asset }}
+            upload/${{ matrix.asset }}.sha256
+          retention-days: 14
+
+  release-assets:
+    name: Upload release assets + checksums
     runs-on: ubuntu-latest
-    needs: [build]
+    needs: [gate, build]
+    if: needs.gate.outputs.ok == 'true'
     steps:
-      - name: Download release assets and upload pbg-checksums.txt
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: binary-pbg-linux-amd64
+          path: dl/linux
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: binary-pbg-macos-arm64
+          path: dl/mac
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: binary-pbg-windows-amd64.exe
+          path: dl/win
+
+      - name: Assemble pbg-checksums.txt and release folder
         run: |
           set -euo pipefail
-          TAG="${{ github.event.release.tag_name }}"
-          mkdir -p assets
-          gh release download "$TAG" \
-            -p "pbg-linux-amd64" \
-            -p "pbg-macos-arm64" \
-            -p "pbg-windows-amd64.exe" \
-            -D assets
-          (cd assets && sha256sum pbg-linux-amd64 pbg-macos-arm64 pbg-windows-amd64.exe > ../pbg-checksums.txt)
-          gh release upload "$TAG" pbg-checksums.txt --clobber
+          mkdir -p release
+          copy_one() {
+            local name="$1"
+            local root="$2"
+            local f sha
+            f=$(find "$root" -name "$name" -type f | head -1)
+            sha=$(find "$root" -name "${name}.sha256" -type f | head -1)
+            test -n "$f"
+            cp "$f" "release/$name"
+            test -n "$sha"
+            cat "$sha" >> release/pbg-checksums.txt
+          }
+          copy_one pbg-linux-amd64 dl/linux
+          copy_one pbg-macos-arm64 dl/mac
+          copy_one pbg-windows-amd64.exe dl/win
+          cat release/pbg-checksums.txt
+
+      - name: Upload to GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/pbg-linux-amd64
+            release/pbg-macos-arm64
+            release/pbg-windows-amd64.exe
+            release/pbg-checksums.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

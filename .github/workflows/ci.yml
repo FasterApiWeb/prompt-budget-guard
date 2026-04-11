@@ -131,8 +131,14 @@ jobs:
           python -m pip install -e "./cli"
           python -m pip install -e "./mcp"
 
-      - name: Run benchmark
-        run: python scripts/benchmark.py --suite estimator --iterations 5
+      - name: Run savings benchmark (CI gate)
+        run: |
+          python scripts/benchmark.py --mode savings \
+            --min-scenario-pct 25 --min-avg-pct 35 \
+            --json-out /tmp/benchmark_results.json
+
+      - name: Latency smoke (estimator)
+        run: python scripts/benchmark.py --mode latency --suite estimator --iterations 5
 
   all-checks:
     name: All checks passed

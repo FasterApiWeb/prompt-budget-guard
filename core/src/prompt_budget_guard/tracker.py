@@ -17,7 +17,7 @@ Quick start::
     print(f"{summary.total_records} calls, {summary.total_tokens} tokens")
 
     with tracker.budget_guard(max_tokens=500_000) as summary:
-        # BudgetExceededError raised on exit if limit is breached
+        # UsageBudgetExceededError raised on exit if limit is breached
         tracker.record(model="gpt-4o", prompt_tokens=100, completion_tokens=50)
 """
 
@@ -199,8 +199,8 @@ class BurnRate:
     daily_tokens_out: float
 
 
-class BudgetExceededError(Exception):
-    """Raised by :meth:`UsageTracker.budget_guard` when a limit is breached."""
+class UsageBudgetExceededError(Exception):
+    """Raised by :meth:`UsageTracker.budget_guard` when aggregate limits are breached."""
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +320,44 @@ class UsageTracker:
         self._conn.commit()
         return record_id
 
+    def update_record(
+        self,
+        record_id: str,
+        *,
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+        cost_usd: float | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Merge updates into an existing ``usage_log`` row (typically post-call)."""
+        row = self._conn.execute(
+            "SELECT model, tokens_in, tokens_out, cost_usd, metadata FROM usage_log WHERE id = ?",
+            (record_id,),
+        ).fetchone()
+        if row is None:
+            msg = f"No usage_log row with id={record_id!r}"
+            raise KeyError(msg)
+        ti = int(row["tokens_in"]) if prompt_tokens is None else int(prompt_tokens)
+        to_ = int(row["tokens_out"]) if completion_tokens is None else int(completion_tokens)
+        meta: dict[str, Any] = json.loads(row["metadata"] or "{}")
+        if metadata:
+            meta.update(metadata)
+        if cost_usd is not None:
+            cost = float(cost_usd)
+        elif prompt_tokens is not None or completion_tokens is not None:
+            cost = _compute_cost(str(row["model"]), ti, to_)
+        else:
+            cost = float(row["cost_usd"])
+        self._conn.execute(
+            """
+            UPDATE usage_log
+            SET tokens_in = ?, tokens_out = ?, cost_usd = ?, metadata = ?
+            WHERE id = ?
+            """,
+            (ti, to_, cost, json.dumps(meta), record_id),
+        )
+        self._conn.commit()
+
     def get_records(
         self,
         *,
@@ -436,7 +474,7 @@ class UsageTracker:
         max_tokens: int | None = None,
         max_usd: float | None = None,
     ) -> Generator[UsageSummary, None, None]:
-        """Context manager that raises :exc:`BudgetExceededError` when limits are exceeded.
+        """Context manager that raises :exc:`UsageBudgetExceededError` when limits are exceeded.
 
         The check is performed **after** the ``with`` block completes, so any
         :meth:`record` calls inside the block are evaluated in aggregate.
@@ -450,24 +488,26 @@ class UsageTracker:
             records are added inside the block).
 
         Raises:
-            BudgetExceededError: If total tokens or USD cost after the block
-                                 exceeds the specified limit.
+            UsageBudgetExceededError: If total tokens or USD cost after the block
+                exceeds the specified limit.
 
         Example::
 
             with tracker.budget_guard(max_tokens=50_000) as pre_summary:
                 tracker.record(model="gpt-4o", prompt_tokens=100, completion_tokens=50)
-            # BudgetExceededError raised here if 150 tokens > 50_000 (it won't be)
+            # UsageBudgetExceededError raised here if 150 tokens > 50_000 (it won't be)
         """
         pre = self.summarize()
         yield pre
 
         post = self.summarize()
         if max_tokens is not None and post.total_tokens > max_tokens:
-            raise BudgetExceededError(f"Token budget exceeded: {post.total_tokens} > {max_tokens}")
+            raise UsageBudgetExceededError(
+                f"Token budget exceeded: {post.total_tokens} > {max_tokens}",
+            )
         if max_usd is not None and post.total_cost_usd > max_usd:
-            raise BudgetExceededError(
-                f"USD budget exceeded: ${post.total_cost_usd:.6f} > ${max_usd:.6f}"
+            raise UsageBudgetExceededError(
+                f"USD budget exceeded: ${post.total_cost_usd:.6f} > ${max_usd:.6f}",
             )
 
     # ------------------------------------------------------------------
