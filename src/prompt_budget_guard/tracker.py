@@ -1,101 +1,203 @@
-"""Persistent token usage tracking backed by SQLite."""
+"""Persistent LLM token-usage tracking backed by SQLite.
+
+Every call to :meth:`UsageTracker.log` writes one row to a local SQLite
+database.  :meth:`get_summary` aggregates those rows over a flexible time
+period, and :meth:`get_burn_rate` computes daily/weekly spending rates and
+a week-over-week trend.
+"""
 
 from __future__ import annotations
 
-import datetime
+import logging
 import uuid
-from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Generator, Iterable
+from typing import Iterable
 
 import sqlite_utils
 
+from prompt_budget_guard.estimator import get_pricing
 
-@dataclass
-class UsageRecord:
-    """A single token-usage event."""
+logger = logging.getLogger(__name__)
 
-    id: str
-    timestamp: str
-    model: str
-    prompt_tokens: int
-    completion_tokens: int
-    total_tokens: int
-    cost_usd: float
-    session_id: str
-    tags: str  # JSON array stored as text
-    metadata: str  # JSON object stored as text
+# ---------------------------------------------------------------------------
+# Period parsing
+# ---------------------------------------------------------------------------
 
-    @property
-    def total_cost_display(self) -> str:
-        return f"${self.cost_usd:.6f}"
-
-
-@dataclass
-class UsageSummary:
-    """Aggregate usage statistics over a set of records."""
-
-    total_records: int
-    total_prompt_tokens: int
-    total_completion_tokens: int
-    total_tokens: int
-    total_cost_usd: float
-    models_used: list[str]
-    period_start: str | None
-    period_end: str | None
-
-    @property
-    def average_tokens_per_call(self) -> float:
-        if self.total_records == 0:
-            return 0.0
-        return self.total_tokens / self.total_records
-
-
-# Cost per 1M tokens (input, output) in USD – update as pricing changes
-_MODEL_COSTS: dict[str, tuple[float, float]] = {
-    "gpt-4o": (5.00, 15.00),
-    "gpt-4o-mini": (0.15, 0.60),
-    "gpt-4-turbo": (10.00, 30.00),
-    "gpt-4": (30.00, 60.00),
-    "gpt-3.5-turbo": (0.50, 1.50),
-    "o1": (15.00, 60.00),
-    "o1-mini": (3.00, 12.00),
-    "claude-3-5-sonnet-20241022": (3.00, 15.00),
-    "claude-3-5-haiku-20241022": (0.80, 4.00),
-    "claude-3-opus-20240229": (15.00, 75.00),
-    "claude-sonnet-4-6": (3.00, 15.00),
-    "claude-opus-4-6": (15.00, 75.00),
-    "claude-haiku-4-5-20251001": (0.80, 4.00),
+_PERIOD_ALIASES: dict[str, int] = {
+    "today": 1,
+    "yesterday": 1,
+    "7d": 7,
+    "week": 7,
+    "30d": 30,
+    "month": 30,
+    "90d": 90,
+    "quarter": 90,
+    "365d": 365,
+    "year": 365,
+    "all": 0,
 }
 
 
-def _compute_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
-    """Return estimated cost in USD for a given model and token counts."""
-    costs = _MODEL_COSTS.get(model)
-    if costs is None:
-        # Search by prefix
-        for prefix, (inp, out) in _MODEL_COSTS.items():
-            if model.startswith(prefix):
-                costs = (inp, out)
-                break
-    if costs is None:
-        return 0.0
-    input_cost_per_m, output_cost_per_m = costs
-    return (prompt_tokens / 1_000_000) * input_cost_per_m + (
-        completion_tokens / 1_000_000
-    ) * output_cost_per_m
+def _parse_period(period: str) -> tuple[datetime | None, datetime | None]:
+    """Convert a human-readable *period* string to ``(since, until)`` UTC datetimes.
+
+    Supported formats:
+
+    * Aliases: ``"today"``, ``"yesterday"``, ``"7d"``, ``"week"``, ``"30d"``,
+      ``"month"``, ``"90d"``, ``"quarter"``, ``"365d"``, ``"year"``, ``"all"``
+    * Rolling days: ``"14d"``, ``"60d"``, etc.
+    * Calendar month: ``"2024-01"`` (returns the full calendar month)
+    * Calendar year: ``"2024"`` (returns the full calendar year)
+
+    Args:
+        period: A period descriptor string.
+
+    Returns:
+        ``(since, until)`` where either may be ``None`` (unbounded).
+
+    Raises:
+        ValueError: If *period* cannot be parsed.
+    """
+    now = datetime.now(tz=timezone.utc)
+
+    if period in _PERIOD_ALIASES:
+        days = _PERIOD_ALIASES[period]
+        if days == 0:
+            return None, None
+        if period == "yesterday":
+            start = (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            end = start.replace(hour=23, minute=59, second=59, microsecond=999999)
+            return start, end
+        return now - timedelta(days=days), now
+
+    # "Nd" rolling window
+    if re.match(r"^\d+d$", period):
+        days = int(period[:-1])
+        return now - timedelta(days=days), now
+
+    # "YYYY-MM" calendar month
+    if re.match(r"^\d{4}-\d{2}$", period):
+        year, month = int(period[:4]), int(period[5:])
+        start = datetime(year, month, 1, tzinfo=timezone.utc)
+        # First day of the next month
+        if month == 12:
+            end = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
+        else:
+            end = datetime(year, month + 1, 1, tzinfo=timezone.utc)
+        return start, end - timedelta(microseconds=1)
+
+    # "YYYY" calendar year
+    if re.match(r"^\d{4}$", period):
+        year = int(period)
+        start = datetime(year, 1, 1, tzinfo=timezone.utc)
+        end = datetime(year + 1, 1, 1, tzinfo=timezone.utc) - timedelta(microseconds=1)
+        return start, end
+
+    raise ValueError(
+        f"Unrecognised period {period!r}. "
+        "Use 'today', '7d', '30d', 'all', 'YYYY-MM', 'YYYY', or 'Nd'."
+    )
+
+
+import re  # placed after the function that uses it to keep module imports grouped
+
+
+# ---------------------------------------------------------------------------
+# Summary and BurnRate dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Summary:
+    """Aggregate statistics over a filtered set of usage records."""
+
+    period: str
+    """The period descriptor that was queried (e.g. ``"7d"``, ``"2024-01"``)."""
+
+    total_tokens_in: int
+    """Sum of all input/prompt tokens in the period."""
+
+    total_tokens_out: int
+    """Sum of all output/completion tokens in the period."""
+
+    total_cost_usd: float
+    """Total estimated cost in USD for the period."""
+
+    call_count: int
+    """Number of individual API calls recorded."""
+
+    models_used: list[str]
+    """Distinct model identifiers seen in the period, sorted alphabetically."""
+
+    projects: list[str]
+    """Distinct project labels seen in the period, sorted alphabetically."""
+
+    avg_cost_per_call: float
+    """Mean cost per API call in USD (0.0 if *call_count* is 0)."""
+
+    peak_day: str | None
+    """ISO date (``YYYY-MM-DD``) of the day with the highest spend, or ``None``."""
+
+    peak_day_cost: float
+    """Total cost on :attr:`peak_day` in USD."""
+
+    @property
+    def total_tokens(self) -> int:
+        """Combined input + output token count."""
+        return self.total_tokens_in + self.total_tokens_out
+
+
+@dataclass
+class BurnRate:
+    """Rolling token-consumption and cost-rate metrics."""
+
+    daily_usd: float
+    """Average spend per calendar day over the past 7 days."""
+
+    weekly_usd: float
+    """Total spend over the past 7 days."""
+
+    monthly_projected_usd: float
+    """30-day cost projection based on :attr:`daily_usd`."""
+
+    trend: str
+    """Direction of spending change: ``"increasing"``, ``"decreasing"``, or ``"stable"``."""
+
+    trend_pct: float
+    """Week-over-week percentage change in spend (positive = more expensive)."""
+
+    daily_tokens_in: float
+    """Average input tokens per day over the last 7 days."""
+
+    daily_tokens_out: float
+    """Average output tokens per day over the last 7 days."""
+
+
+# ---------------------------------------------------------------------------
+# UsageTracker
+# ---------------------------------------------------------------------------
 
 
 class UsageTracker:
-    """Track LLM token usage persistently in a SQLite database.
+    """Log LLM API calls and query usage statistics from a SQLite database.
+
+    Each call to :meth:`log` inserts one row.  :meth:`get_summary` aggregates
+    over a flexible period; :meth:`get_burn_rate` gives rolling-rate metrics.
 
     Example::
 
         tracker = UsageTracker("usage.db")
-        tracker.record(model="gpt-4o", prompt_tokens=100, completion_tokens=50)
-        summary = tracker.summarize()
-        print(summary.total_cost_usd)
+        tracker.log(
+            tokens_in=1_200,
+            tokens_out=350,
+            model="claude-sonnet-4-6",
+            cost=0.004725,
+            project="my-app",
+        )
+        print(tracker.get_summary("7d"))
+        print(tracker.get_burn_rate())
     """
 
     TABLE = "usage"
@@ -108,12 +210,12 @@ class UsageTracker:
     ) -> None:
         """
         Args:
-            db_path: Path to the SQLite database file.
-                Use ``:memory:`` for an in-memory database (testing).
-            session_id: Optional identifier for the current session.
-                Defaults to a random UUID.
+            db_path: Path to the SQLite database file.  Pass ``":memory:"`` for
+                an in-memory database (useful in tests).
+            session_id: Optional session label attached to every row inserted
+                by this instance.  Defaults to a random UUID.
         """
-        self.db_path = Path(db_path) if db_path != ":memory:" else db_path  # type: ignore[arg-type]
+        self.db_path = db_path
         self.session_id = session_id or str(uuid.uuid4())
         self._db = sqlite_utils.Database(db_path)
         self._ensure_schema()
@@ -122,70 +224,76 @@ class UsageTracker:
     # Public API
     # ------------------------------------------------------------------
 
-    def record(
+    def log(
         self,
-        *,
+        tokens_in: int,
+        tokens_out: int,
         model: str,
-        prompt_tokens: int,
-        completion_tokens: int,
-        tags: list[str] | None = None,
+        cost: float,
+        project: str,
+        *,
         metadata: dict | None = None,
-        cost_usd: float | None = None,
-        timestamp: datetime.datetime | None = None,
     ) -> str:
-        """Insert a usage record and return its ID.
+        """Record a single LLM API call.
 
         Args:
-            model: Model identifier (e.g. ``"gpt-4o"``).
-            prompt_tokens: Number of input/prompt tokens consumed.
-            completion_tokens: Number of output/completion tokens generated.
-            tags: Optional list of string labels for filtering.
-            metadata: Arbitrary JSON-serialisable metadata.
-            cost_usd: Override the computed cost. If omitted, cost is
-                computed from the built-in pricing table.
-            timestamp: Override the event timestamp (defaults to now UTC).
+            tokens_in: Number of input/prompt tokens consumed.
+            tokens_out: Number of output/completion tokens generated.
+            model: The model identifier (e.g. ``"claude-sonnet-4-6"``).
+            cost: Total cost in USD for this call.  Pass the value from your
+                SDK response or compute it with :func:`~estimator.get_pricing`.
+            project: A label grouping related calls (e.g. your app or feature
+                name).
+            metadata: Optional JSON-serialisable dict of extra fields stored
+                alongside the record.
 
         Returns:
-            The UUID string of the newly created record.
+            The UUID string of the newly created row.
         """
         import json
 
         record_id = str(uuid.uuid4())
-        ts = (timestamp or datetime.datetime.utcnow()).isoformat()
-        total = prompt_tokens + completion_tokens
-        cost = cost_usd if cost_usd is not None else _compute_cost(
-            model, prompt_tokens, completion_tokens
-        )
+        now = datetime.now(tz=timezone.utc).isoformat()
 
         self._db[self.TABLE].insert(  # type: ignore[index]
             {
                 "id": record_id,
-                "timestamp": ts,
+                "timestamp": now,
                 "model": model,
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": total,
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+                "total_tokens": tokens_in + tokens_out,
                 "cost_usd": cost,
+                "project": project,
                 "session_id": self.session_id,
-                "tags": json.dumps(tags or []),
                 "metadata": json.dumps(metadata or {}),
             }
         )
         return record_id
 
-    def record_from_response(self, response: object, *, model: str | None = None) -> str:
-        """Record usage from an Anthropic or OpenAI SDK response object.
+    def log_from_response(
+        self,
+        response: object,
+        *,
+        model: str | None = None,
+        project: str = "default",
+    ) -> str:
+        """Record usage directly from an Anthropic or OpenAI SDK response object.
 
-        Supports:
-        - ``anthropic.types.Message`` (has ``.usage.input_tokens``)
-        - OpenAI ``ChatCompletion`` (has ``.usage.prompt_tokens``)
+        Supports ``anthropic.types.Message`` (``usage.input_tokens``) and
+        OpenAI ``ChatCompletion`` (``usage.prompt_tokens``).  Cost is calculated
+        automatically from the current pricing table.
 
         Args:
-            response: The raw SDK response object.
+            response: The raw SDK response.
             model: Override the model name extracted from the response.
+            project: Project label for the record.
 
         Returns:
-            The UUID string of the newly created record.
+            The UUID string of the created row.
+
+        Raises:
+            ValueError: If the response has no recognisable ``.usage`` attribute.
         """
         usage = getattr(response, "usage", None)
         if usage is None:
@@ -193,201 +301,214 @@ class UsageTracker:
 
         detected_model: str = model or getattr(response, "model", "unknown")
 
-        # Anthropic SDK
         if hasattr(usage, "input_tokens"):
-            return self.record(
-                model=detected_model,
-                prompt_tokens=usage.input_tokens,
-                completion_tokens=usage.output_tokens,
-            )
+            tokens_in, tokens_out = usage.input_tokens, usage.output_tokens
+        elif hasattr(usage, "prompt_tokens"):
+            tokens_in, tokens_out = usage.prompt_tokens, usage.completion_tokens
+        else:
+            raise ValueError(f"Unrecognised usage object: {type(usage)}")
 
-        # OpenAI SDK
-        if hasattr(usage, "prompt_tokens"):
-            return self.record(
-                model=detected_model,
-                prompt_tokens=usage.prompt_tokens,
-                completion_tokens=usage.completion_tokens,
-            )
+        cost = self._compute_cost(detected_model, tokens_in, tokens_out)
+        return self.log(
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            model=detected_model,
+            cost=cost,
+            project=project,
+        )
 
-        raise ValueError(f"Unrecognised usage object type: {type(usage)}")
-
-    def summarize(
-        self,
-        *,
-        model: str | None = None,
-        session_id: str | None = None,
-        since: datetime.datetime | None = None,
-        until: datetime.datetime | None = None,
-        tags: list[str] | None = None,
-    ) -> UsageSummary:
-        """Return aggregate statistics, optionally filtered.
+    def get_summary(self, period: str = "30d") -> Summary:
+        """Return aggregate usage statistics for the specified time period.
 
         Args:
-            model: Only include records for this model.
-            session_id: Only include records for this session.
-            since: Only include records at or after this timestamp (UTC).
-            until: Only include records before or at this timestamp (UTC).
-            tags: Only include records that have ALL of these tags.
+            period: Time window to aggregate.  Supported values:
+
+                * Aliases: ``"today"``, ``"7d"``, ``"week"``, ``"30d"``,
+                  ``"month"``, ``"90d"``, ``"quarter"``, ``"year"``, ``"all"``
+                * Rolling: ``"14d"``, ``"60d"``, …
+                * Calendar month: ``"2024-01"``
+                * Calendar year: ``"2024"``
+
+        Returns:
+            :class:`Summary` with aggregated metrics for the period.
         """
-        rows = list(self._query_records(model=model, session_id=session_id, since=since, until=until, tags=tags))
+        since, until = _parse_period(period)
+        rows = list(self._query_rows(since=since, until=until))
 
         if not rows:
-            return UsageSummary(
-                total_records=0,
-                total_prompt_tokens=0,
-                total_completion_tokens=0,
-                total_tokens=0,
+            return Summary(
+                period=period,
+                total_tokens_in=0,
+                total_tokens_out=0,
                 total_cost_usd=0.0,
+                call_count=0,
                 models_used=[],
-                period_start=None,
-                period_end=None,
+                projects=[],
+                avg_cost_per_call=0.0,
+                peak_day=None,
+                peak_day_cost=0.0,
             )
 
-        timestamps = [r["timestamp"] for r in rows]
-        return UsageSummary(
-            total_records=len(rows),
-            total_prompt_tokens=sum(r["prompt_tokens"] for r in rows),
-            total_completion_tokens=sum(r["completion_tokens"] for r in rows),
-            total_tokens=sum(r["total_tokens"] for r in rows),
-            total_cost_usd=sum(r["cost_usd"] for r in rows),
-            models_used=sorted({r["model"] for r in rows}),
-            period_start=min(timestamps),
-            period_end=max(timestamps),
+        total_in = sum(r["tokens_in"] for r in rows)
+        total_out = sum(r["tokens_out"] for r in rows)
+        total_cost = sum(r["cost_usd"] for r in rows)
+        models = sorted({r["model"] for r in rows})
+        projects = sorted({r["project"] for r in rows})
+
+        # Peak day
+        day_costs: dict[str, float] = {}
+        for r in rows:
+            day = r["timestamp"][:10]
+            day_costs[day] = day_costs.get(day, 0.0) + r["cost_usd"]
+        peak_day = max(day_costs, key=day_costs.__getitem__)
+
+        return Summary(
+            period=period,
+            total_tokens_in=total_in,
+            total_tokens_out=total_out,
+            total_cost_usd=round(total_cost, 8),
+            call_count=len(rows),
+            models_used=models,
+            projects=projects,
+            avg_cost_per_call=round(total_cost / len(rows), 8),
+            peak_day=peak_day,
+            peak_day_cost=round(day_costs[peak_day], 8),
         )
 
-    def get_records(
-        self,
-        *,
-        model: str | None = None,
-        session_id: str | None = None,
-        since: datetime.datetime | None = None,
-        until: datetime.datetime | None = None,
-        limit: int = 100,
-    ) -> list[UsageRecord]:
-        """Fetch individual records, newest first."""
-        rows = list(
-            self._query_records(
-                model=model, session_id=session_id, since=since, until=until
-            )
-        )
-        rows.sort(key=lambda r: r["timestamp"], reverse=True)
-        return [self._row_to_record(r) for r in rows[:limit]]
+    def get_burn_rate(self) -> BurnRate:
+        """Compute rolling spend and token-consumption rates.
 
-    def delete_session(self, session_id: str) -> int:
-        """Delete all records for *session_id*. Returns count deleted."""
-        table = self._db[self.TABLE]  # type: ignore[index]
-        before = table.count
-        table.delete_where("session_id = ?", [session_id])
-        return before - table.count
+        Calculates metrics over the past 7 and 14 days to determine the current
+        daily rate, a 30-day cost projection, and the week-over-week trend.
 
-    def export_csv(self, path: str | Path) -> None:
-        """Export all records to a CSV file."""
-        import csv
-
-        records = self.get_records(limit=10_000_000)
-        path = Path(path)
-        with path.open("w", newline="") as fh:
-            if not records:
-                return
-            writer = csv.DictWriter(fh, fieldnames=list(records[0].__dataclass_fields__))
-            writer.writeheader()
-            for rec in records:
-                writer.writerow(rec.__dict__)
-
-    @contextmanager
-    def budget_guard(
-        self,
-        max_tokens: int,
-        *,
-        model: str | None = None,
-        session_id: str | None = None,
-        since: datetime.datetime | None = None,
-    ) -> Generator[UsageSummary, None, None]:
-        """Context manager that raises if cumulative usage exceeds *max_tokens*.
-
-        Example::
-
-            with tracker.budget_guard(max_tokens=100_000, model="gpt-4o") as summary:
-                # make LLM calls …
-                tracker.record(model="gpt-4o", prompt_tokens=50, completion_tokens=10)
+        Returns:
+            :class:`BurnRate` with daily/weekly/projected USD costs and a trend
+            indicator (``"increasing"``, ``"decreasing"``, or ``"stable"``).
         """
-        summary = self.summarize(model=model, session_id=session_id, since=since)
-        yield summary
-        updated = self.summarize(model=model, session_id=session_id, since=since)
-        if updated.total_tokens > max_tokens:
-            raise BudgetExceededError(
-                f"Token budget exceeded: used {updated.total_tokens:,} of "
-                f"{max_tokens:,} tokens (${updated.total_cost_usd:.4f} USD)"
-            )
+        now = datetime.now(tz=timezone.utc)
+        week_since = now - timedelta(days=7)
+        fortnight_since = now - timedelta(days=14)
+
+        this_week = list(self._query_rows(since=week_since, until=now))
+        prev_week = list(self._query_rows(since=fortnight_since, until=week_since))
+
+        weekly_cost = sum(r["cost_usd"] for r in this_week)
+        prev_weekly_cost = sum(r["cost_usd"] for r in prev_week)
+        daily_usd = weekly_cost / 7
+
+        tokens_in_total = sum(r["tokens_in"] for r in this_week)
+        tokens_out_total = sum(r["tokens_out"] for r in this_week)
+
+        # Trend
+        if prev_weekly_cost == 0:
+            trend_pct = 0.0
+            trend = "stable"
+        else:
+            trend_pct = round((weekly_cost - prev_weekly_cost) / prev_weekly_cost * 100, 2)
+            if trend_pct > 5:
+                trend = "increasing"
+            elif trend_pct < -5:
+                trend = "decreasing"
+            else:
+                trend = "stable"
+
+        return BurnRate(
+            daily_usd=round(daily_usd, 8),
+            weekly_usd=round(weekly_cost, 8),
+            monthly_projected_usd=round(daily_usd * 30, 6),
+            trend=trend,
+            trend_pct=trend_pct,
+            daily_tokens_in=round(tokens_in_total / 7, 1),
+            daily_tokens_out=round(tokens_out_total / 7, 1),
+        )
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
     def _ensure_schema(self) -> None:
+        """Create the usage table and indices if they do not already exist."""
         if self.TABLE not in self._db.table_names():
             self._db[self.TABLE].create(  # type: ignore[index]
                 {
                     "id": str,
                     "timestamp": str,
                     "model": str,
-                    "prompt_tokens": int,
-                    "completion_tokens": int,
+                    "tokens_in": int,
+                    "tokens_out": int,
                     "total_tokens": int,
                     "cost_usd": float,
+                    "project": str,
                     "session_id": str,
-                    "tags": str,
                     "metadata": str,
                 },
                 pk="id",
             )
-            self._db[self.TABLE].create_index(["model"])  # type: ignore[index]
-            self._db[self.TABLE].create_index(["session_id"])  # type: ignore[index]
-            self._db[self.TABLE].create_index(["timestamp"])  # type: ignore[index]
+            for col in ("model", "project", "session_id", "timestamp"):
+                self._db[self.TABLE].create_index([col])  # type: ignore[index]
 
-    def _query_records(
+    def _query_rows(
         self,
         *,
-        model: str | None,
-        session_id: str | None,
-        since: datetime.datetime | None,
-        until: datetime.datetime | None,
-        tags: list[str] | None = None,
+        since: datetime | None,
+        until: datetime | None,
+        model: str | None = None,
+        project: str | None = None,
     ) -> Iterable[dict]:
-        where_clauses: list[str] = []
+        """Yield raw rows matching the given filters.
+
+        Args:
+            since: Inclusive lower bound on ``timestamp`` (UTC).
+            until: Inclusive upper bound on ``timestamp`` (UTC).
+            model: Exact model name filter, or ``None`` for all models.
+            project: Exact project label filter, or ``None`` for all projects.
+
+        Yields:
+            Row dicts from the usage table.
+        """
+        clauses: list[str] = []
         params: list[object] = []
 
-        if model:
-            where_clauses.append("model = ?")
-            params.append(model)
-        if session_id:
-            where_clauses.append("session_id = ?")
-            params.append(session_id)
         if since:
-            where_clauses.append("timestamp >= ?")
+            clauses.append("timestamp >= ?")
             params.append(since.isoformat())
         if until:
-            where_clauses.append("timestamp <= ?")
+            clauses.append("timestamp <= ?")
             params.append(until.isoformat())
+        if model:
+            clauses.append("model = ?")
+            params.append(model)
+        if project:
+            clauses.append("project = ?")
+            params.append(project)
 
-        where = " AND ".join(where_clauses) if where_clauses else None
-        rows = (
+        where = " AND ".join(clauses) if clauses else None
+        yield from (
             self._db[self.TABLE].rows_where(where, params)  # type: ignore[index]
             if where
             else self._db[self.TABLE].rows  # type: ignore[index]
         )
 
-        if tags:
-            import json
-
-            rows = (r for r in rows if all(t in json.loads(r["tags"]) for t in tags))
-
-        return rows
-
     @staticmethod
-    def _row_to_record(row: dict) -> UsageRecord:
-        return UsageRecord(**row)
+    def _compute_cost(model: str, tokens_in: int, tokens_out: int) -> float:
+        """Estimate the USD cost for *model* given token counts.
 
+        Args:
+            model: Model identifier.
+            tokens_in: Input token count.
+            tokens_out: Output token count.
 
-class BudgetExceededError(Exception):
-    """Raised when a token budget is exceeded."""
+        Returns:
+            Estimated cost in USD, or 0.0 if the model is not in the pricing table.
+        """
+        pricing = get_pricing()
+        costs: dict[str, float] | None = pricing.get(model)
+        if costs is None:
+            lower = model.lower()
+            for family in ("haiku", "sonnet", "opus"):
+                if family in lower and family in pricing:
+                    costs = pricing[family]
+                    break
+        if costs is None:
+            return 0.0
+        return (tokens_in / 1_000_000) * costs["in"] + (tokens_out / 1_000_000) * costs["out"]

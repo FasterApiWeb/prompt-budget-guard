@@ -1,274 +1,369 @@
-"""Context packing – fit as many items as possible into a token budget."""
+"""Context packing – relevance-score source files and pack them into a token budget.
+
+Files are read from disk, scored against a natural-language query using a
+BM25-inspired term-frequency model, then greedily selected in relevance order
+until the token budget is exhausted.  Tree-sitter is used when available to
+extract code symbols (function names, class names, identifiers) from source
+files for richer relevance matching.
+"""
 
 from __future__ import annotations
 
-import enum
+import logging
+import math
+import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Generic, Sequence, TypeVar
+from pathlib import Path
+from typing import Sequence
 
 from prompt_budget_guard.estimator import TokenEstimator
 
-T = TypeVar("T")
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# BM25 constants (Okapi BM25)
+# ---------------------------------------------------------------------------
+
+_BM25_K1: float = 1.5   # term-frequency saturation
+_BM25_B: float = 0.75   # length normalisation factor
+
+# Tree-sitter language registry: extension → language name
+_TS_LANGUAGE_MAP: dict[str, str] = {
+    ".py": "python",
+    ".js": "javascript",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".jsx": "javascript",
+    ".go": "go",
+    ".rs": "rust",
+    ".java": "java",
+    ".c": "c",
+    ".cpp": "cpp",
+    ".h": "c",
+    ".rb": "ruby",
+}
 
 
-class PackingStrategy(enum.Enum):
-    """Strategy for selecting items when filling a token budget."""
-
-    GREEDY = "greedy"
-    """Add items in order until the budget is exhausted."""
-
-    PRIORITY = "priority"
-    """Sort items by a priority score before packing (highest first)."""
-
-    ROUND_ROBIN = "round_robin"
-    """Interleave items from multiple groups/categories."""
-
-    SMALLEST_FIRST = "smallest_first"
-    """Fit smaller items first to maximise the number of included items."""
+# ---------------------------------------------------------------------------
+# PackResult
+# ---------------------------------------------------------------------------
 
 
 @dataclass
-class PackedContext(Generic[T]):
-    """Result of a packing operation."""
+class PackResult:
+    """The output of a :meth:`ContextPacker.pack` operation."""
 
-    included: list[T]
-    excluded: list[T]
+    included_files: list[Path]
+    """Files that fit within the token budget, ordered by relevance (highest first)."""
+
     total_tokens: int
-    budget_tokens: int
-    overflow_tokens: int = field(init=False)
+    """Combined token count of all *included_files*."""
 
-    def __post_init__(self) -> None:
-        self.overflow_tokens = max(0, self.total_tokens - self.budget_tokens)
+    dropped_files: list[Path]
+    """Files that were excluded because the budget was exhausted or they could
+    not be read."""
+
+    budget: int = field(repr=False)
+    """The token budget passed to :meth:`~ContextPacker.pack`."""
 
     @property
     def utilization_pct(self) -> float:
-        """Percentage of the budget consumed (0–100)."""
-        if self.budget_tokens == 0:
+        """Percentage of the budget consumed by :attr:`included_files` (0–100)."""
+        if self.budget == 0:
             return 0.0
-        return round(self.total_tokens / self.budget_tokens * 100, 2)
+        return round(self.total_tokens / self.budget * 100, 2)
 
     @property
-    def is_over_budget(self) -> bool:
-        return self.total_tokens > self.budget_tokens
+    def tokens_remaining(self) -> int:
+        """Tokens still available within the budget."""
+        return max(0, self.budget - self.total_tokens)
 
 
-@dataclass
-class PackerItem(Generic[T]):
-    """Wrapper that associates a packer item with its serialized text and priority."""
-
-    value: T
-    text: str
-    token_count: int
-    priority: float = 1.0
-    group: str = "default"
+# ---------------------------------------------------------------------------
+# ContextPacker
+# ---------------------------------------------------------------------------
 
 
-class ContextPacker(Generic[T]):
-    """Pack a collection of items into a fixed token budget.
+class ContextPacker:
+    """Score source files by relevance to a query and pack them into a token budget.
 
-    Items are any Python objects. You supply a *serializer* callable that
-    converts an item to its text representation, which is then token-counted.
+    Scoring uses a BM25-inspired term-frequency model over the file's text
+    content.  When tree-sitter is installed, code symbols (function/class names,
+    identifiers) are extracted and weighted more heavily than plain text tokens.
 
     Example::
 
-        packer = ContextPacker[dict](model="gpt-4o", budget=4096)
-        messages = [{"role": "user", "content": "..."}, ...]
-        packed = packer.pack(messages, serializer=json.dumps)
-        print(packed.included)
+        packer = ContextPacker(model="claude-sonnet-4-6")
+        files = list(Path("src").rglob("*.py"))
+        scores = packer.score_relevance(files, query="database connection pooling")
+        result = packer.pack(files, budget=40_000, query="database connection pooling")
+        for f in result.included_files:
+            print(f)
     """
 
     def __init__(
         self,
         *,
-        model: str = "gpt-4o",
-        budget: int,
-        strategy: PackingStrategy = PackingStrategy.GREEDY,
-        overhead_tokens: int = 0,
+        model: str = "claude-sonnet-4-6",
+        encoding: str = "cl100k_base",
+        symbol_weight: float = 3.0,
+        filename_weight: float = 2.0,
+        max_file_bytes: int = 1_048_576,
     ) -> None:
         """
         Args:
-            model: The LLM model name (used for tokenisation).
-            budget: Maximum number of tokens allowed.
-            strategy: How to select and order items.
-            overhead_tokens: Fixed overhead to subtract from *budget*
-                (e.g. system prompt tokens already counted elsewhere).
+            model: LLM model name used to determine token counts and budgets.
+            encoding: Tiktoken encoding name for token counting.
+            symbol_weight: Multiplier applied to BM25 scores for code symbols
+                (function names, class names) extracted via tree-sitter.
+            filename_weight: Multiplier applied when query terms appear in the
+                file name or parent directory names.
+            max_file_bytes: Files larger than this many bytes are skipped to
+                avoid reading huge binaries.  Defaults to 1 MiB.
         """
         self.model = model
-        self.budget = budget
-        self.strategy = strategy
-        self.overhead_tokens = overhead_tokens
-        self._estimator = TokenEstimator(model=model)
+        self.symbol_weight = symbol_weight
+        self.filename_weight = filename_weight
+        self.max_file_bytes = max_file_bytes
+        self._estimator = TokenEstimator(encoding=encoding)
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
+    def score_relevance(
+        self,
+        files: list[Path],
+        query: str,
+    ) -> list[tuple[Path, float]]:
+        """Score each file in *files* by its relevance to *query*.
 
-    @property
-    def effective_budget(self) -> int:
-        """Budget minus any fixed overhead."""
-        return max(0, self.budget - self.overhead_tokens)
+        Relevance is computed with a BM25-inspired formula over the file's
+        tokenised content.  Code symbols extracted by tree-sitter are weighted
+        by :attr:`symbol_weight`; query terms that appear in the file path are
+        weighted by :attr:`filename_weight`.
+
+        Args:
+            files: Paths to the files to score.  Non-existent or unreadable
+                files receive a score of 0 and are included in the output.
+            query: A natural-language description of what you are looking for.
+
+        Returns:
+            List of ``(path, score)`` tuples sorted descending by score.  All
+            input files are represented; unreadable files have score 0.0.
+        """
+        query_terms = self._tokenize(query)
+        if not query_terms:
+            return [(f, 0.0) for f in files]
+
+        # First pass: collect term frequencies and document lengths
+        doc_data: list[tuple[Path, dict[str, int], int]] = []
+        for path in files:
+            content, symbols = self._read_file(path)
+            tf = self._term_frequencies(content, symbols)
+            doc_len = max(1, len(self._tokenize(content)))
+            doc_data.append((path, tf, doc_len))
+
+        # IDF: log((N - df + 0.5) / (df + 0.5) + 1) – clamped to 0
+        N = len(doc_data)
+        df: dict[str, int] = {}
+        for _, tf, _ in doc_data:
+            for term in query_terms:
+                if tf.get(term, 0) > 0:
+                    df[term] = df.get(term, 0) + 1
+
+        avg_dl = sum(dl for _, _, dl in doc_data) / max(1, N)
+
+        results: list[tuple[Path, float]] = []
+        for path, tf, doc_len in doc_data:
+            score = 0.0
+            for term in query_terms:
+                idf = math.log((N - df.get(term, 0) + 0.5) / (df.get(term, 0) + 0.5) + 1)
+                freq = tf.get(term, 0)
+                numerator = freq * (_BM25_K1 + 1)
+                denominator = freq + _BM25_K1 * (1 - _BM25_B + _BM25_B * doc_len / avg_dl)
+                score += idf * (numerator / max(denominator, 1e-9))
+
+            # Filename bonus
+            path_str = " ".join(path.parts).lower()
+            for term in query_terms:
+                if term in path_str:
+                    score += self.filename_weight
+
+            results.append((path, round(score, 6)))
+
+        results.sort(key=lambda x: x[1], reverse=True)
+        return results
 
     def pack(
         self,
-        items: Sequence[T],
-        *,
-        serializer: Callable[[T], str] = str,
-        priority_fn: Callable[[T], float] | None = None,
-        group_fn: Callable[[T], str] | None = None,
-    ) -> PackedContext[T]:
-        """Pack *items* into the configured token budget.
+        files: list[Path],
+        budget: int,
+        query: str,
+    ) -> PackResult:
+        """Select as many files as possible to fit within *budget* tokens.
+
+        Files are considered in descending relevance order (computed by
+        :meth:`score_relevance`).  Each file is token-counted; if it fits in the
+        remaining budget it is included, otherwise it is dropped.
 
         Args:
-            items: The items to pack.
-            serializer: Converts an item to a string for token counting.
-            priority_fn: Returns a priority score for an item (higher = more
-                important). Only used with ``PRIORITY`` strategy.
-            group_fn: Returns a group label for an item. Only used with
-                ``ROUND_ROBIN`` strategy.
+            files: Candidate files to pack.
+            budget: Maximum total token count for all included files.
+            query: Natural-language description used to rank files by relevance.
 
         Returns:
-            A :class:`PackedContext` describing what fit and what did not.
+            :class:`PackResult` with :attr:`~PackResult.included_files` in
+            relevance order and :attr:`~PackResult.dropped_files` listing
+            everything that did not fit or could not be read.
         """
-        wrapped = self._wrap_items(items, serializer, priority_fn, group_fn)
-        ordered = self._apply_strategy(wrapped)
-        return self._fill_budget(ordered, items)
+        scored = self.score_relevance(files, query)
+        included: list[Path] = []
+        dropped: list[Path] = []
+        used_tokens = 0
 
-    def pack_messages(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        priority_fn: Callable[[dict[str, Any]], float] | None = None,
-    ) -> PackedContext[dict[str, Any]]:
-        """Convenience wrapper for chat message lists.
+        for path, _score in scored:
+            content, _ = self._read_file(path)
+            if content is None:
+                dropped.append(path)
+                continue
+            token_count = self._estimator.count_tokens(content)
+            if used_tokens + token_count <= budget:
+                included.append(path)
+                used_tokens += token_count
+            else:
+                dropped.append(path)
 
-        Estimates tokens using the chat-aware formula (role + overhead).
-        """
-
-        def _message_serializer(msg: dict[str, Any]) -> str:
-            role = msg.get("role", "")
-            content = msg.get("content", "")
-            return f"{role}: {content}"
-
-        return self.pack(
-            messages,
-            serializer=_message_serializer,
-            priority_fn=priority_fn,
+        return PackResult(
+            included_files=included,
+            total_tokens=used_tokens,
+            dropped_files=dropped,
+            budget=budget,
         )
-
-    def split_chunks(
-        self,
-        text: str,
-        *,
-        chunk_overlap: int = 0,
-    ) -> list[str]:
-        """Split *text* into chunks that each fit within the effective budget.
-
-        Args:
-            text: The text to split.
-            chunk_overlap: Number of tokens to repeat at the start of each
-                subsequent chunk (sliding-window style).
-
-        Returns:
-            List of text chunks.
-        """
-        if chunk_overlap >= self.effective_budget:
-            raise ValueError("chunk_overlap must be smaller than effective_budget")
-
-        enc = self._estimator._encoding
-        all_tokens = enc.encode(text)
-        step = self.effective_budget - chunk_overlap
-        chunks: list[str] = []
-        start = 0
-        while start < len(all_tokens):
-            chunk_tokens = all_tokens[start : start + self.effective_budget]
-            chunks.append(enc.decode(chunk_tokens))
-            start += step
-        return chunks
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _wrap_items(
-        self,
-        items: Sequence[T],
-        serializer: Callable[[T], str],
-        priority_fn: Callable[[T], float] | None,
-        group_fn: Callable[[T], str] | None,
-    ) -> list[PackerItem[T]]:
-        wrapped: list[PackerItem[T]] = []
-        for item in items:
-            text = serializer(item)
-            token_count = self._estimator.count_tokens(text)
-            priority = priority_fn(item) if priority_fn else 1.0
-            group = group_fn(item) if group_fn else "default"
-            wrapped.append(
-                PackerItem(
-                    value=item,
-                    text=text,
-                    token_count=token_count,
-                    priority=priority,
-                    group=group,
-                )
-            )
-        return wrapped
+    def _read_file(self, path: Path) -> tuple[str, list[str]]:
+        """Read *path* and return ``(text_content, symbol_list)``.
 
-    def _apply_strategy(self, wrapped: list[PackerItem[T]]) -> list[PackerItem[T]]:
-        if self.strategy == PackingStrategy.GREEDY:
-            return wrapped
+        Returns ``("", [])`` if the file does not exist, is too large, or
+        cannot be decoded as UTF-8.
 
-        if self.strategy == PackingStrategy.PRIORITY:
-            return sorted(wrapped, key=lambda x: x.priority, reverse=True)
+        Args:
+            path: Path to the file to read.
 
-        if self.strategy == PackingStrategy.SMALLEST_FIRST:
-            return sorted(wrapped, key=lambda x: x.token_count)
+        Returns:
+            Tuple of the file's text content and any code symbols extracted
+            by tree-sitter (empty list for non-code files or when tree-sitter
+            is unavailable).
+        """
+        try:
+            if not path.exists() or not path.is_file():
+                return "", []
+            if path.stat().st_size > self.max_file_bytes:
+                logger.debug("Skipping %s: exceeds max_file_bytes (%d)", path, self.max_file_bytes)
+                return "", []
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            logger.debug("Cannot read %s: %s", path, exc)
+            return "", []
 
-        if self.strategy == PackingStrategy.ROUND_ROBIN:
-            return self._round_robin_order(wrapped)
-
-        return wrapped
+        symbols = self._extract_symbols(path, content)
+        return content, symbols
 
     @staticmethod
-    def _round_robin_order(wrapped: list[PackerItem[T]]) -> list[PackerItem[T]]:
-        from collections import defaultdict
+    def _extract_symbols(path: Path, content: str) -> list[str]:
+        """Extract code symbols from *content* using tree-sitter.
 
-        groups: dict[str, list[PackerItem[T]]] = defaultdict(list)
-        for item in wrapped:
-            groups[item.group].append(item)
+        Falls back gracefully to regex-based extraction if tree-sitter is not
+        installed or the language is not supported.
 
-        ordered: list[PackerItem[T]] = []
-        group_lists = list(groups.values())
-        max_len = max((len(g) for g in group_lists), default=0)
-        for i in range(max_len):
-            for g in group_lists:
-                if i < len(g):
-                    ordered.append(g[i])
-        return ordered
+        Args:
+            path: Source file path (used to determine language by extension).
+            content: File text content.
 
-    def _fill_budget(
-        self,
-        ordered: list[PackerItem[T]],
-        original_items: Sequence[T],
-    ) -> PackedContext[T]:
-        included: list[T] = []
-        excluded: list[T] = []
-        used_tokens = 0
-        included_set: set[int] = set()
+        Returns:
+            List of lowercase symbol name strings.
+        """
+        ext = path.suffix.lower()
 
-        for item in ordered:
-            if used_tokens + item.token_count <= self.effective_budget:
-                included.append(item.value)
-                used_tokens += item.token_count
-                included_set.add(id(item.value))
-            else:
-                excluded.append(item.value)
+        # tree-sitter path
+        try:
+            import tree_sitter  # noqa: F401
+            from tree_sitter_languages import get_language, get_parser  # type: ignore[import]
 
-        # Preserve original order for included items
-        included_ordered = [i for i in original_items if id(i) in included_set]
+            lang_name = _TS_LANGUAGE_MAP.get(ext)
+            if lang_name is None:
+                raise ValueError("unsupported extension")
 
-        return PackedContext(
-            included=included_ordered,
-            excluded=excluded,
-            total_tokens=used_tokens,
-            budget_tokens=self.effective_budget,
-        )
+            parser = get_parser(lang_name)
+            tree = parser.parse(content.encode())
+
+            symbols: list[str] = []
+            cursor = tree.walk()
+
+            def _visit(node: object) -> None:  # type: ignore[type-arg]
+                n = node  # type: ignore[assignment]
+                if n.type in (  # type: ignore[union-attr]
+                    "identifier",
+                    "function_definition",
+                    "class_definition",
+                    "method_definition",
+                ):
+                    text = n.text.decode() if hasattr(n, "text") else ""  # type: ignore[union-attr]
+                    if text:
+                        symbols.append(text.lower())
+                for child in n.children:  # type: ignore[union-attr]
+                    _visit(child)
+
+            _visit(cursor.node)
+            return symbols
+
+        except Exception:
+            pass
+
+        # Regex fallback: extract Python/JS/Go-style function and class names
+        identifiers: list[str] = []
+        for pattern in (
+            r"\bdef\s+(\w+)",
+            r"\bclass\s+(\w+)",
+            r"\bfunc\s+(\w+)",
+            r"\bfunction\s+(\w+)",
+            r"\bconst\s+(\w+)",
+            r"\blet\s+(\w+)",
+        ):
+            identifiers.extend(m.lower() for m in re.findall(pattern, content))
+        return identifiers
+
+    @staticmethod
+    def _tokenize(text: str) -> list[str]:
+        """Split *text* into lowercase word tokens, stripping punctuation.
+
+        Args:
+            text: Input string.
+
+        Returns:
+            List of non-empty lowercase word tokens.
+        """
+        return [t for t in re.split(r"[^a-z0-9_]+", text.lower()) if t]
+
+    def _term_frequencies(
+        self, content: str, symbols: list[str]
+    ) -> dict[str, int]:
+        """Build a term-frequency dict combining content tokens and symbols.
+
+        Symbols are added with :attr:`symbol_weight` multiplier to boost their
+        contribution to the BM25 score.
+
+        Args:
+            content: File text content.
+            symbols: Code symbols extracted from the file.
+
+        Returns:
+            Dict mapping token → effective frequency.
+        """
+        tf: dict[str, int] = {}
+        for token in self._tokenize(content):
+            tf[token] = tf.get(token, 0) + 1
+        # Upweight symbols
+        for sym in symbols:
+            tf[sym] = tf.get(sym, 0) + int(self.symbol_weight)
+        return tf

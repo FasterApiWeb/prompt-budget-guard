@@ -42,6 +42,7 @@ dev = [
 [project.scripts]
 pbg-serve = "prompt_budget_guard.mcp_server:serve"
 pbg-benchmark = "scripts.benchmark:main"
+pbg-pricing = "prompt_budget_guard.estimator:pricing_cli"
 
 [project.urls]
 Homepage = "https://github.com/fasterapiweb/prompt-budget-guard"
