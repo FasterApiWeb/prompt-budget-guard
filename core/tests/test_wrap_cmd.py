@@ -86,9 +86,7 @@ class TestWrapBasic:
         combined = _combined_output(result)
         assert "[pbg]" in combined
 
-    def test_wrap_with_budget_passes_when_under(
-        self, isolated_db: str, fake_claude: str
-    ) -> None:
+    def test_wrap_with_budget_passes_when_under(self, isolated_db: str, fake_claude: str) -> None:
         runner = CliRunner()
         result = runner.invoke(
             main,
@@ -132,9 +130,7 @@ class TestWrapBudgetExceeded:
 
 
 class TestWrapForce:
-    def test_force_proceeds_despite_budget(
-        self, isolated_db: str, fake_claude: str
-    ) -> None:
+    def test_force_proceeds_despite_budget(self, isolated_db: str, fake_claude: str) -> None:
         runner = CliRunner()
         result = runner.invoke(
             main,
@@ -146,9 +142,7 @@ class TestWrapForce:
         assert "--force active" in combined
         assert "[pbg]" in combined
 
-    def test_force_records_forced_metadata(
-        self, isolated_db: str, fake_claude: str
-    ) -> None:
+    def test_force_records_forced_metadata(self, isolated_db: str, fake_claude: str) -> None:
         from prompt_budget_guard.tracker import UsageTracker
 
         runner = CliRunner()
@@ -170,9 +164,7 @@ class TestWrapForce:
 
 
 class TestWrapModelOverride:
-    def test_model_flag_injects_model_arg(
-        self, isolated_db: str, fake_claude: str
-    ) -> None:
+    def test_model_flag_injects_model_arg(self, isolated_db: str, fake_claude: str) -> None:
         runner = CliRunner()
         result = runner.invoke(
             main,
@@ -218,9 +210,7 @@ class TestAliasHint:
 
 
 class TestCostSummaryFormat:
-    def test_cost_summary_has_expected_parts(
-        self, isolated_db: str, fake_claude: str
-    ) -> None:
+    def test_cost_summary_has_expected_parts(self, isolated_db: str, fake_claude: str) -> None:
         runner = CliRunner()
         result = runner.invoke(
             main,

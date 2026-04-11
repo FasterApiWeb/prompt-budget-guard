@@ -747,7 +747,7 @@ def _print_alias_hint() -> None:
         return
     err_console.print(
         Panel.fit(
-            '[cyan]Add to ~/.zshrc:[/cyan]  alias claude=\'pbg wrap -- claude\'',
+            "[cyan]Add to ~/.zshrc:[/cyan]  alias claude='pbg wrap -- claude'",
             title="[bold]Shell alias suggestion[/bold]",
             border_style="dim",
         ),
@@ -792,8 +792,7 @@ def wrap_cmd(
     args = list(claude_args)
     if not args:
         raise click.UsageError(
-            "Provide claude command after '--'.\n"
-            "Example: pbg wrap -- claude -p \"your prompt\""
+            "Provide claude command after '--'.\nExample: pbg wrap -- claude -p \"your prompt\""
         )
 
     claude_exe = args[0]
@@ -802,9 +801,7 @@ def wrap_cmd(
     if model:
         fam = _resolve_model(model)
         model_id = MODEL_IDS[fam]
-        has_model_flag = any(
-            a in ("--model", "-m") or a.startswith("--model=") for a in pass_args
-        )
+        has_model_flag = any(a in ("--model", "-m") or a.startswith("--model=") for a in pass_args)
         if not has_model_flag:
             pass_args = ["--model", model_id, *pass_args]
 
