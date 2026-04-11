@@ -7,7 +7,7 @@ import datetime
 import pytest
 
 from prompt_budget_guard.tracker import (
-    BudgetExceededError,
+    UsageBudgetExceededError,
     UsageRecord,
     UsageSummary,
     UsageTracker,
@@ -214,7 +214,7 @@ class TestUsageTracker:
             tracker.record(model="gpt-4o", prompt_tokens=100, completion_tokens=50)
 
     def test_budget_guard_raises_when_exceeded(self, tracker: UsageTracker) -> None:
-        with pytest.raises(BudgetExceededError), tracker.budget_guard(max_tokens=5):
+        with pytest.raises(UsageBudgetExceededError), tracker.budget_guard(max_tokens=5):
             tracker.record(model="gpt-4o", prompt_tokens=100, completion_tokens=50)
 
     def test_budget_guard_yields_summary(self, tracker: UsageTracker) -> None:

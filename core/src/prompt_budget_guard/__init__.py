@@ -1,4 +1,4 @@
-"""prompt-budget-guard: token estimation, context packing, and budget tracking."""
+"""prompt-budget-guard: token estimation, context packing, and usage tracking."""
 
 from __future__ import annotations
 
@@ -11,19 +11,28 @@ __all__ = [
     "BudgetStatus",
     "BurnRate",
     "CacheHint",
+    "ClaudeInterceptor",
+    "ClaudeLogReader",
     "CompressResult",
     "ContextPacker",
     "EstimateResult",
     "EstimationResult",
+    "InterceptResult",
     "PackResult",
     "PromptCompressor",
+    "SessionMeta",
+    "SessionStats",
     "Strategy",
     "Summary",
     "TokenEstimator",
+    "UsageBudgetExceededError",
     "UsageRecord",
     "UsageSummary",
     "UsageTracker",
+    "find_sessions",
     "get_pricing",
+    "import_sessions_to_tracker",
+    "parse_session",
     "refresh_pricing",
 ]
 
@@ -43,12 +52,22 @@ from prompt_budget_guard.estimator import (
     get_pricing,
     refresh_pricing,
 )
+from prompt_budget_guard.exceptions import BudgetExceededError
+from prompt_budget_guard.interceptor import ClaudeInterceptor, InterceptResult
+from prompt_budget_guard.log_reader import (
+    ClaudeLogReader,
+    SessionMeta,
+    SessionStats,
+    find_sessions,
+    import_sessions_to_tracker,
+    parse_session,
+)
 from prompt_budget_guard.packer import ContextPacker, PackResult
 from prompt_budget_guard.tracker import (
-    BudgetExceededError,
     BudgetStatus,
     BurnRate,
     Summary,
+    UsageBudgetExceededError,
     UsageRecord,
     UsageSummary,
     UsageTracker,
