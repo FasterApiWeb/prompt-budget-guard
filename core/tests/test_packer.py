@@ -5,11 +5,10 @@ from __future__ import annotations
 import pytest
 
 from prompt_budget_guard.packer import (
-    ContextPacker,
     PackedContext,
     PackingStrategy,
+    TokenBudgetPacker,
 )
-
 
 SAMPLE_TEXTS = [
     "The quick brown fox jumps over the lazy dog.",
@@ -82,8 +81,8 @@ class TestContextPacker:
         budget: int = 50,
         strategy: PackingStrategy = PackingStrategy.GREEDY,
         overhead: int = 0,
-    ) -> ContextPacker[str]:
-        return ContextPacker(
+    ) -> TokenBudgetPacker[str]:
+        return TokenBudgetPacker(
             model="gpt-4o",
             budget=budget,
             strategy=strategy,
@@ -179,7 +178,7 @@ class TestContextPacker:
 
     def test_round_robin_interleaves_groups(self) -> None:
         texts = ["a1", "a2", "b1", "b2"]
-        packer: ContextPacker[str] = ContextPacker(
+        packer: TokenBudgetPacker[str] = TokenBudgetPacker(
             model="gpt-4o",
             budget=10_000,
             strategy=PackingStrategy.ROUND_ROBIN,
@@ -200,7 +199,7 @@ class TestContextPacker:
             {"role": "user", "content": "Tell me a joke."},
             {"role": "assistant", "content": "Why did the chicken cross the road?"},
         ]
-        packer: ContextPacker[dict] = ContextPacker(
+        packer: TokenBudgetPacker[dict] = TokenBudgetPacker(
             model="gpt-4o",
             budget=10_000,
         )
@@ -209,7 +208,7 @@ class TestContextPacker:
 
     def test_pack_messages_limits_when_over_budget(self) -> None:
         messages = [{"role": "user", "content": "word " * 100} for _ in range(10)]
-        packer: ContextPacker[dict] = ContextPacker(
+        packer: TokenBudgetPacker[dict] = TokenBudgetPacker(
             model="gpt-4o",
             budget=50,
         )

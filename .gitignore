@@ -72,6 +72,11 @@ benchmark_results/
 # MCP server state
 .mcp_state/
 
+# Node (VS Code extension)
+vscode-extension/node_modules/
+vscode-extension/out/
+vscode-extension/*.vsix
+
 # ============================================================
 # Editors & IDEs
 # ============================================================

@@ -1,0 +1,33 @@
+name: Build CLI binary (PyInstaller)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  pyinstaller:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: |
+          pip install --upgrade pip
+          pip install pyinstaller
+          pip install -e "./core[dev]" -e "./cli" --no-deps
+
+      - name: Build one-file binary
+        run: |
+          pyinstaller --onefile --name pbg-cli \
+            --hidden-import=prompt_budget_guard \
+            cli/src/pbg_cli/cli.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pbg-cli-linux
+          path: dist/pbg-cli
+          retention-days: 14

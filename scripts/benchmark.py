@@ -5,14 +5,14 @@ from __future__ import annotations
 
 import statistics
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
 import click
 
 from prompt_budget_guard.compressor import CompressionStrategy, ContextCompressor
 from prompt_budget_guard.estimator import TokenEstimator
-from prompt_budget_guard.packer import ContextPacker, PackingStrategy
+from prompt_budget_guard.packer import PackingStrategy, TokenBudgetPacker
 
 # ---------------------------------------------------------------------------
 # Benchmark harness
@@ -58,7 +58,7 @@ class BenchResult:
             f"mean={self.mean_ms:7.2f}ms  "
             f"median={self.median_ms:7.2f}ms  "
             f"stdev={self.stdev_ms:6.2f}ms  "
-            f"[{self.min_ms:.2f}–{self.max_ms:.2f}ms]  "
+            f"[{self.min_ms:.2f}-{self.max_ms:.2f}ms]  "
             f"n={self.iterations}"
         )
 
@@ -89,18 +89,28 @@ def bench_estimator(model: str, iterations: int) -> list[BenchResult]:
     long_ = LOREM
 
     return [
-        run_benchmark(f"estimate short ({len(short)} chars)", lambda: estimator.estimate(short), iterations),
-        run_benchmark(f"estimate medium ({len(medium)} chars)", lambda: estimator.estimate(medium), iterations),
-        run_benchmark(f"estimate long ({len(long_)} chars)", lambda: estimator.estimate(long_), iterations),
         run_benchmark(
-            "estimate_messages (5 messages)",
-            lambda: estimator.estimate_messages(
-                [{"role": "user", "content": medium}] * 5
-            ),
+            f"estimate short ({len(short)} chars)",
+            lambda: estimator.estimate(short),
             iterations,
         ),
         run_benchmark(
-            f"count_tokens long",
+            f"estimate medium ({len(medium)} chars)",
+            lambda: estimator.estimate(medium),
+            iterations,
+        ),
+        run_benchmark(
+            f"estimate long ({len(long_)} chars)",
+            lambda: estimator.estimate(long_),
+            iterations,
+        ),
+        run_benchmark(
+            "estimate_messages (5 messages)",
+            lambda: estimator.estimate_messages([{"role": "user", "content": medium}] * 5),
+            iterations,
+        ),
+        run_benchmark(
+            "count_tokens long",
             lambda: estimator.count_tokens(long_),
             iterations,
         ),
@@ -117,7 +127,7 @@ def bench_packer(model: str, iterations: int) -> list[BenchResult]:
     results: list[BenchResult] = []
 
     for strategy in PackingStrategy:
-        packer: ContextPacker[str] = ContextPacker(
+        packer: TokenBudgetPacker[str] = TokenBudgetPacker(
             model=model, budget=500, strategy=strategy
         )
         results.append(
@@ -128,7 +138,7 @@ def bench_packer(model: str, iterations: int) -> list[BenchResult]:
             )
         )
 
-    packer_split: ContextPacker[str] = ContextPacker(model=model, budget=200)
+    packer_split: TokenBudgetPacker[str] = TokenBudgetPacker(model=model, budget=200)
     results.append(
         run_benchmark(
             "split_chunks (long text, budget=200)",

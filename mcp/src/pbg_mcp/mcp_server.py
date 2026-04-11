@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastmcp import FastMCP
 from pydantic import BaseModel, Field
 
 from prompt_budget_guard.compressor import CompressionStrategy, ContextCompressor
 from prompt_budget_guard.estimator import CONTEXT_LIMITS, TokenEstimator
-from prompt_budget_guard.packer import ContextPacker, PackingStrategy
+from prompt_budget_guard.packer import PackingStrategy, TokenBudgetPacker
 from prompt_budget_guard.tracker import UsageTracker
 
 # ---------------------------------------------------------------------------
@@ -153,7 +152,7 @@ def estimate_tokens(
 @mcp.tool()
 def estimate_messages_tokens(
     messages: Annotated[
-        list[dict],
+        list[dict[str, Any]],
         Field(description='List of {"role": ..., "content": ...} message dicts.'),
     ],
     model: Annotated[str, Field(description="LLM model name.")] = _DEFAULT_MODEL,
@@ -192,9 +191,9 @@ def compress_text(
     """Compress text to fit within a token budget using the specified strategy."""
     try:
         strat = CompressionStrategy(strategy)
-    except ValueError:
+    except ValueError as exc:
         valid = [s.value for s in CompressionStrategy]
-        raise ValueError(f"Invalid strategy {strategy!r}. Choose from: {valid}")
+        raise ValueError(f"Invalid strategy {strategy!r}. Choose from: {valid}") from exc
 
     api_key = anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY")
     compressor = ContextCompressor(
@@ -230,11 +229,11 @@ def pack_texts(
     """Select as many texts as possible to fit within a token budget."""
     try:
         strat = PackingStrategy(strategy)
-    except ValueError:
+    except ValueError as exc:
         valid = [s.value for s in PackingStrategy]
-        raise ValueError(f"Invalid strategy {strategy!r}. Choose from: {valid}")
+        raise ValueError(f"Invalid strategy {strategy!r}. Choose from: {valid}") from exc
 
-    packer: ContextPacker[str] = ContextPacker(
+    packer: TokenBudgetPacker[str] = TokenBudgetPacker(
         model=model,
         budget=budget,
         strategy=strat,
@@ -260,7 +259,9 @@ def record_usage(
     model: Annotated[str, Field(description="The model that was called.")],
     prompt_tokens: Annotated[int, Field(description="Input token count.")],
     completion_tokens: Annotated[int, Field(description="Output token count.")],
-    tags: Annotated[list[str], Field(description="Optional labels.")] = [],  # noqa: B006
+    tags: Annotated[list[str], Field(description="Optional labels.")] = Field(
+        default_factory=list
+    ),
 ) -> RecordUsageResponse:
     """Record a token usage event and persist it to the local SQLite database."""
     from prompt_budget_guard.tracker import _compute_cost

@@ -1,7 +1,4 @@
 repos:
-  # ---------------------------------------------------------------------------
-  # General hygiene
-  # ---------------------------------------------------------------------------
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.6.0
     hooks:
@@ -18,45 +15,48 @@ repos:
       - id: mixed-line-ending
         args: ["--fix=lf"]
 
-  # ---------------------------------------------------------------------------
-  # Ruff – linting + formatting
-  # ---------------------------------------------------------------------------
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.6.9
+    rev: v0.8.6
     hooks:
       - id: ruff
         args: ["--fix", "--exit-non-zero-on-fix"]
+        files: ^(core|cli|mcp)/src/|^core/tests/|^scripts/
       - id: ruff-format
+        files: ^(core|cli|mcp)/src/|^core/tests/|^scripts/
 
-  # ---------------------------------------------------------------------------
-  # Mypy – static type checking
-  # ---------------------------------------------------------------------------
   - repo: https://github.com/pre-commit/mirrors-mypy
     rev: v1.11.2
     hooks:
       - id: mypy
+        files: ^(core|cli|mcp)/src/
         additional_dependencies:
           - tiktoken>=0.7
           - anthropic>=0.36
           - fastmcp>=2.0
           - sqlite-utils>=3.36
           - types-click
-        args: ["--ignore-missing-imports"]
+        args:
+          - --ignore-missing-imports
+          - core/src/prompt_budget_guard
+          - cli/src/pbg_cli
+          - mcp/src/pbg_mcp
 
-  # ---------------------------------------------------------------------------
-  # Pytest – run the test suite on commit
-  # ---------------------------------------------------------------------------
+  - repo: local
+    hooks:
+      - id: eslint-vscode
+        name: eslint (vscode-extension)
+        entry: bash -c 'cd vscode-extension && npm ci --silent && npm run lint'
+        language: system
+        files: ^vscode-extension/.*\.(ts|tsx|js|json)$
+        pass_filenames: false
+
   - repo: local
     hooks:
       - id: pytest
         name: pytest
         language: system
-        entry: python -m pytest
-        args:
-          - tests/
-          - --tb=short
-          - -q
-          - --no-header
+        entry: python3 -m pytest
+        args: [core/tests/, --tb=short, -q, --no-header]
         pass_filenames: false
         always_run: true
         stages: [pre-push]

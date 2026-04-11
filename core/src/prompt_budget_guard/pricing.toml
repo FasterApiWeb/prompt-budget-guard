@@ -13,3 +13,12 @@ out = 15.00
 [models.opus]
 in  = 15.00
 out = 75.00
+
+# OpenAI (approximate public list prices — USD per 1M tokens)
+[models.gpt-4o]
+in  = 5.00
+out = 15.00
+
+[models.gpt-4o-mini]
+in  = 0.15
+out = 0.60

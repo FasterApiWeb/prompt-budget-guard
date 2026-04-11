@@ -22,13 +22,13 @@ from __future__ import annotations
 import argparse
 import random
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 # Allow running from the repo root without installing the package.
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).parent.parent / "core" / "src"))
 
-from prompt_budget_guard.tracker import UsageTracker  # noqa: E402
+from prompt_budget_guard.tracker import UsageTracker
 
 # ---------------------------------------------------------------------------
 # Synthetic-data configuration
@@ -60,9 +60,9 @@ PROJECTS: list[str] = [
 # Typical (min, max) token ranges per surface to mimic real usage patterns.
 SURFACE_TOKEN_RANGES: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {
     #                          (prompt_min, max)   (completion_min, max)
-    "cli":     ((200,  6_000), (100, 1_500)),
-    "vscode":  ((500, 12_000), (200, 3_000)),
-    "mcp":     ((100,  3_000), ( 50,   800)),
+    "cli": ((200, 6_000), (100, 1_500)),
+    "vscode": ((500, 12_000), (200, 3_000)),
+    "mcp": ((100, 3_000), (50, 800)),
 }
 
 # Model weights: cheaper models are called more often.
@@ -76,7 +76,7 @@ def _pick_surface(rng: random.Random) -> str:
 
 
 def _calls_for_day(rng: random.Random) -> int:
-    """Return a plausible number of API calls for a single day (5–30)."""
+    """Return a plausible number of API calls for a single day (5-30)."""
     # Weekday-like variation without needing real weekday logic.
     base = rng.randint(5, 20)
     spike = rng.random() < 0.1  # 10 % chance of a heavy day
@@ -105,7 +105,7 @@ def seed(
         dry-run mode).
     """
     rng = random.Random(seed_val)
-    now = datetime.now(tz=timezone.utc).replace(hour=23, minute=59, second=59)
+    now = datetime.now(tz=UTC).replace(hour=23, minute=59, second=59)
 
     rows: list[dict] = []
     for day_offset in range(days):
@@ -211,8 +211,7 @@ def main() -> None:
 
     if not args.dry_run:
         print(
-            f"Seeded {total} records into '{args.db_path}' "
-            f"({args.days} days, seed={args.seed})."
+            f"Seeded {total} records into '{args.db_path}' ({args.days} days, seed={args.seed})."
         )
 
 

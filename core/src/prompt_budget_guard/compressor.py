@@ -9,11 +9,12 @@ breakpoints (static, long-lived content ≥ 2 048 tokens) and returns typed
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 import textwrap
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
 
 from prompt_budget_guard.estimator import TokenEstimator
 
@@ -24,13 +25,13 @@ _MIN_CACHE_TOKENS: int = 2_048
 
 # Patterns that delimit "structural" sections of a prompt
 _SECTION_PATTERNS: list[re.Pattern[str]] = [
-    re.compile(r"^#{1,3}\s+.+$", re.MULTILINE),           # Markdown headings
-    re.compile(r"^[-=]{4,}$", re.MULTILINE),               # Horizontal rules
+    re.compile(r"^#{1,3}\s+.+$", re.MULTILINE),  # Markdown headings
+    re.compile(r"^[-=]{4,}$", re.MULTILINE),  # Horizontal rules
     re.compile(
         r"<(system|context|document|tool|function|instructions?|examples?)[\s>]",
         re.IGNORECASE,
-    ),                                                      # XML-style section tags
-    re.compile(r"^\s*\{\"[a-zA-Z_]+\"\s*:", re.MULTILINE), # JSON block starts
+    ),  # XML-style section tags
+    re.compile(r"^\s*\{\"[a-zA-Z_]+\"\s*:", re.MULTILINE),  # JSON block starts
 ]
 
 
@@ -72,7 +73,7 @@ class CompressResult:
     """Token count of :attr:`text`."""
 
     savings_pct: float
-    """Percentage of tokens removed (0–100).  0.0 when no compression was
+    """Percentage of tokens removed (0-100).  0.0 when no compression was
     applied."""
 
     text: str
@@ -171,7 +172,7 @@ class PromptCompressor:
         self.strategy = strategy
         self.anthropic_api_key = anthropic_api_key
         self.summarize_model = summarize_model
-        self._est = TokenEstimator(encoding=encoding)
+        self._est = TokenEstimator(model=model, encoding=encoding)
 
     def compress(
         self,
@@ -302,9 +303,7 @@ class PromptCompressor:
                 accumulated_tokens = 0
 
         # Any remaining accumulated text that is large enough
-        if accumulated_tokens >= _MIN_CACHE_TOKENS and not self._looks_dynamic(
-            accumulated
-        ):
+        if accumulated_tokens >= _MIN_CACHE_TOKENS and not self._looks_dynamic(accumulated):
             last_end = segments[-1][1] if segments else len(prompt)
             hints.append(
                 CacheHint(
@@ -494,7 +493,11 @@ class PromptCompressor:
                 }
             ],
         )
-        return response.content[0].text  # type: ignore[index]
+        first = response.content[0]
+        text_attr = getattr(first, "text", None)
+        if isinstance(text_attr, str):
+            return text_attr
+        return str(first)
 
     # ------------------------------------------------------------------
     # Cache-hint helpers
@@ -533,13 +536,155 @@ class PromptCompressor:
             Boolean indicating likely dynamism.
         """
         dynamic_patterns = [
-            r"\{\{[^}]+\}\}",       # Jinja2 / Handlebars {{var}}
-            r"\{[a-zA-Z_]\w*\}",    # Python f-string / .format() {var}
+            r"\{\{[^}]+\}\}",  # Jinja2 / Handlebars {{var}}
+            r"\{[a-zA-Z_]\w*\}",  # Python f-string / .format() {var}
             r"<[A-Z_][A-Z_0-9]*>",  # Placeholder <VARIABLE>
-            r"\$\{[^}]+\}",         # Shell / JS template ${var}
-            r"%\([^)]+\)[sd]",      # %-style Python %(name)s
+            r"\$\{[^}]+\}",  # Shell / JS template ${var}
+            r"%\([^)]+\)[sd]",  # %-style Python %(name)s
         ]
-        for pat in dynamic_patterns:
-            if re.search(pat, text):
-                return True
-        return False
+        return any(re.search(pat, text) for pat in dynamic_patterns)
+
+
+# ---------------------------------------------------------------------------
+# Legacy / alternate API (tests + MCP)
+# ---------------------------------------------------------------------------
+
+
+class CompressionStrategy(StrEnum):
+    """String-valued strategies for :class:`ContextCompressor`."""
+
+    TRUNCATE = "truncate"
+    ELLIPSIS_MIDDLE = "ellipsis_middle"
+    REMOVE_WHITESPACE = "remove_whitespace"
+    STRIP_COMMENTS = "strip_comments"
+    SENTENCE_TRIM = "sentence_trim"
+    SUMMARIZE = "summarize"
+
+
+def _compression_to_strategy(cs: CompressionStrategy) -> Strategy:
+    if cs == CompressionStrategy.REMOVE_WHITESPACE:
+        return Strategy.WHITESPACE
+    return Strategy(cs.value)
+
+
+@dataclass
+class CompressionResult:
+    """Compression outcome with both text and token fields (legacy shape)."""
+
+    original_text: str
+    compressed_text: str
+    original_tokens: int
+    compressed_tokens: int
+    strategy: str
+
+    @property
+    def compression_ratio(self) -> float:
+        if self.original_tokens == 0:
+            return 1.0
+        return self.compressed_tokens / self.original_tokens
+
+    @property
+    def tokens_saved(self) -> int:
+        return max(0, self.original_tokens - self.compressed_tokens)
+
+    @property
+    def savings_pct(self) -> float:
+        if self.original_tokens == 0:
+            return 0.0
+        return round(
+            (self.original_tokens - self.compressed_tokens) / self.original_tokens * 100,
+            2,
+        )
+
+
+class ContextCompressor:
+    """Thin wrapper around :class:`PromptCompressor` using :class:`CompressionStrategy`."""
+
+    def __init__(
+        self,
+        *,
+        model: str = "gpt-4o",
+        target_tokens: int,
+        strategy: CompressionStrategy = CompressionStrategy.ELLIPSIS_MIDDLE,
+        anthropic_api_key: str | None = None,
+    ) -> None:
+        self.model = model
+        self.target_tokens = target_tokens
+        self.strategy = strategy
+        self._inner = PromptCompressor(
+            target_tokens=target_tokens,
+            model=model,
+            strategy=_compression_to_strategy(strategy),
+            anthropic_api_key=anthropic_api_key,
+        )
+
+    def compress(self, text: str) -> CompressionResult:
+        strat = self.strategy
+        if isinstance(strat, str):
+            if strat not in {s.value for s in CompressionStrategy}:
+                msg = f"Unknown strategy: {strat!r}"
+                raise ValueError(msg)
+            strat = CompressionStrategy(strat)
+        elif not isinstance(strat, CompressionStrategy):
+            msg = f"Unknown strategy: {strat!r}"
+            raise ValueError(msg)
+        inner_strat = _compression_to_strategy(strat)
+        original_tokens = self._inner._est.count_tokens(text)
+        if original_tokens <= self.target_tokens and inner_strat in (
+            Strategy.WHITESPACE,
+            Strategy.STRIP_COMMENTS,
+        ):
+            transformed = self._inner._apply(inner_strat, text)
+            compressed_tokens = self._inner._est.count_tokens(transformed)
+            return CompressionResult(
+                original_text=text,
+                compressed_text=transformed,
+                original_tokens=original_tokens,
+                compressed_tokens=compressed_tokens,
+                strategy=inner_strat.value,
+            )
+        res = self._inner.compress(text, strategies=[inner_strat])
+        return CompressionResult(
+            original_text=text,
+            compressed_text=res.text,
+            original_tokens=res.original_tokens,
+            compressed_tokens=res.compressed_tokens,
+            strategy=res.strategy,
+        )
+
+    def compress_messages(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        preserve_last_n: int = 0,
+    ) -> list[dict[str, str]]:
+        out = copy.deepcopy(messages)
+        if not out:
+            return out
+        start = 1 if out[0].get("role") == "system" else 0
+        end = len(out) - preserve_last_n
+        for i in range(start, max(start, end)):
+            content = str(out[i].get("content", ""))
+            cr = self.compress(content)
+            out[i]["content"] = cr.compressed_text
+        return out
+
+    def auto_compress(
+        self,
+        text: str,
+        *,
+        strategies: list[CompressionStrategy] | None = None,
+    ) -> CompressionResult:
+        pipeline = (
+            [_compression_to_strategy(s) for s in strategies]
+            if strategies
+            else [_compression_to_strategy(self.strategy)]
+        )
+        res = self._inner.compress(text, strategies=pipeline)
+        return CompressionResult(
+            original_text=text,
+            compressed_text=res.text,
+            original_tokens=res.original_tokens,
+            compressed_tokens=res.compressed_tokens,
+            strategy=res.strategy,
+        )

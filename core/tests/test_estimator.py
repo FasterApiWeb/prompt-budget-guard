@@ -144,7 +144,7 @@ class TestTokenEstimator:
             est.fits_in_context("hello")
 
     def test_fits_respects_reserve(self) -> None:
-        # Reserve almost the entire context – short text should still not fit
+        # Reserve almost the entire context - short text should still not fit
         limit = CONTEXT_LIMITS["gpt-4o"]
         assert not self.estimator.fits_in_context("hello", reserve_tokens=limit - 1)
 
