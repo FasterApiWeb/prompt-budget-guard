@@ -17,14 +17,21 @@ __all__ = [
     # tracker
     "UsageTracker",
     "Summary",
+    "BudgetStatus",
     "BurnRate",
     # compressor
     "PromptCompressor",
     "CompressResult",
+    "CacheHint",
     "Strategy",
 ]
 
-from prompt_budget_guard.compressor import CompressResult, PromptCompressor, Strategy
+from prompt_budget_guard.compressor import (
+    CacheHint,
+    CompressResult,
+    PromptCompressor,
+    Strategy,
+)
 from prompt_budget_guard.estimator import (
     CONTEXT_WINDOWS,
     PRICING,
@@ -34,4 +41,4 @@ from prompt_budget_guard.estimator import (
     refresh_pricing,
 )
 from prompt_budget_guard.packer import ContextPacker, PackResult
-from prompt_budget_guard.tracker import BurnRate, Summary, UsageTracker
+from prompt_budget_guard.tracker import BudgetStatus, BurnRate, Summary, UsageTracker
