@@ -16,9 +16,13 @@ __all__ = [
     "PackResult",
     # tracker
     "UsageTracker",
-    "Summary",
+    "UsageRecord",
+    "UsageSummary",
+    "BudgetExceededError",
     "BudgetStatus",
     "BurnRate",
+    # backward-compat alias
+    "Summary",
     # compressor
     "PromptCompressor",
     "CompressResult",
@@ -41,4 +45,12 @@ from prompt_budget_guard.estimator import (
     refresh_pricing,
 )
 from prompt_budget_guard.packer import ContextPacker, PackResult
-from prompt_budget_guard.tracker import BudgetStatus, BurnRate, Summary, UsageTracker
+from prompt_budget_guard.tracker import (
+    BudgetExceededError,
+    BudgetStatus,
+    BurnRate,
+    Summary,
+    UsageRecord,
+    UsageSummary,
+    UsageTracker,
+)
