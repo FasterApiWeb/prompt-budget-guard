@@ -43,8 +43,7 @@ def test_wrap_call_budget_exceeded() -> None:
 def test_wrap_call_updates_tracker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     fake = tmp_path / "claude"
     fake.write_text(
-        "#!/bin/sh\n"
-        'echo \'{"input_tokens": 20, "output_tokens": 5}\'\n',
+        '#!/bin/sh\necho \'{"input_tokens": 20, "output_tokens": 5}\'\n',
         encoding="utf-8",
     )
     fake.chmod(0o755)
