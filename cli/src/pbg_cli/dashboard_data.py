@@ -90,7 +90,7 @@ def build_dashboard_payload(tracker: UsageTracker) -> dict[str, Any]:
             row[m] = round(per_model.get(m, 0.0), 6)
         daily_cost_by_model.append(row)
 
-    surface_cost = defaultdict(float)
+    surface_cost: defaultdict[str, float] = defaultdict(float)
     for r in rows:
         if _in_range(r.timestamp, start_month, now):
             surface_cost[r.surface] += float(r.cost_usd)
@@ -100,7 +100,7 @@ def build_dashboard_payload(tracker: UsageTracker) -> dict[str, Any]:
     else:
         surface_pct = {k: round(v / surf_total * 100.0, 2) for k, v in surface_cost.items()}
 
-    project_cost = defaultdict(float)
+    project_cost: defaultdict[str, float] = defaultdict(float)
     for r in rows:
         if _in_range(r.timestamp, start_month, now):
             project_cost[r.project] += float(r.cost_usd)
