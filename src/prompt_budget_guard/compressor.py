@@ -3,14 +3,15 @@
 :class:`PromptCompressor` reduces a prompt's token count through a cascade of
 lossless and lossy transformations.  :meth:`get_cache_hints` analyses a prompt
 for sections that are strong candidates for Anthropic's ``cache_control``
-breakpoints (static, long-lived content ≥ 2 048 tokens).
+breakpoints (static, long-lived content ≥ 2 048 tokens) and returns typed
+:class:`CacheHint` objects with position and token-count metadata.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 import textwrap
-import logging
 from dataclasses import dataclass
 from enum import Enum
 
@@ -25,9 +26,11 @@ _MIN_CACHE_TOKENS: int = 2_048
 _SECTION_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"^#{1,3}\s+.+$", re.MULTILINE),           # Markdown headings
     re.compile(r"^[-=]{4,}$", re.MULTILINE),               # Horizontal rules
-    re.compile(r"<(system|context|document|tool|function|instructions?|examples?)[\s>]",
-               re.IGNORECASE),                             # XML-style section tags
-    re.compile(r"^\s*\{\"[a-zA-Z_]+\"\s*:", re.MULTILINE),# JSON block starts
+    re.compile(
+        r"<(system|context|document|tool|function|instructions?|examples?)[\s>]",
+        re.IGNORECASE,
+    ),                                                      # XML-style section tags
+    re.compile(r"^\s*\{\"[a-zA-Z_]+\"\s*:", re.MULTILINE), # JSON block starts
 ]
 
 
@@ -66,13 +69,15 @@ class CompressResult:
     """Token count of the input prompt."""
 
     compressed_tokens: int
-    """Token count of :attr:`compressed_text`."""
+    """Token count of :attr:`text`."""
 
     savings_pct: float
-    """Percentage of tokens removed (0–100)."""
+    """Percentage of tokens removed (0–100).  0.0 when no compression was
+    applied."""
 
-    compressed_text: str
-    """The compressed prompt text."""
+    text: str
+    """The compressed prompt text (equal to the original if no compression was
+    necessary)."""
 
     strategy: str
     """Name of the :class:`Strategy` that produced this result, or ``"none"``
@@ -85,6 +90,36 @@ class CompressResult:
 
 
 # ---------------------------------------------------------------------------
+# CacheHint
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CacheHint:
+    """A segment of a prompt that is a good candidate for an Anthropic
+    ``cache_control`` breakpoint.
+
+    Insert an Anthropic ``{"cache_control": {"type": "ephemeral"}}`` marker
+    immediately after the segment identified by :attr:`text` (or use
+    :attr:`end_char` to locate the insertion point in the original string).
+    """
+
+    text: str
+    """The text of the cacheable segment, as it appears in the original prompt."""
+
+    start_char: int
+    """Character offset of the first character of :attr:`text` in the original
+    prompt."""
+
+    end_char: int
+    """Character offset one past the last character of :attr:`text` (exclusive
+    end, matching Python slice semantics)."""
+
+    tokens: int
+    """Token count of :attr:`text` according to the estimator's encoding."""
+
+
+# ---------------------------------------------------------------------------
 # PromptCompressor
 # ---------------------------------------------------------------------------
 
@@ -93,19 +128,20 @@ class PromptCompressor:
     """Reduce prompt token counts and identify Anthropic prompt-cache breakpoints.
 
     A single :meth:`compress` call applies one or more :class:`Strategy`
-    passes until the prompt fits within *target_tokens*.  :meth:`get_cache_hints`
-    analyses the prompt structure and returns the text segments that are the
-    best candidates for ``cache_control`` breakpoints.
+    passes until the prompt fits within :attr:`target_tokens`.
+    :meth:`get_cache_hints` analyses the prompt structure and returns the text
+    segments that are the best candidates for ``cache_control`` breakpoints.
 
     Example::
 
         compressor = PromptCompressor(target_tokens=4_096)
         result = compressor.compress(long_system_prompt)
         print(f"Saved {result.savings_pct:.1f}% ({result.tokens_saved} tokens)")
+        print(result.text[:200])
 
         hints = compressor.get_cache_hints(prompt)
         for hint in hints:
-            print("Cache after:", hint[:80], "…")
+            print(f"Cache breakpoint at char {hint.end_char} ({hint.tokens} tokens)")
     """
 
     def __init__(
@@ -120,11 +156,12 @@ class PromptCompressor:
     ) -> None:
         """
         Args:
-            target_tokens: Maximum token count the compressed prompt must fit within.
+            target_tokens: Maximum token count the compressed prompt must fit
+                within.
             model: LLM model name used only for context-window metadata.
-            encoding: Tiktoken encoding for token counting.
-            strategy: Default compression strategy.  :meth:`compress` also
-                accepts a *strategies* override for multi-pass cascades.
+            encoding: Tiktoken encoding name for token counting.
+            strategy: Default compression strategy applied by :meth:`compress`
+                when no *strategies* override is provided.
             anthropic_api_key: Required for :attr:`Strategy.SUMMARIZE`.
                 Falls back to the ``ANTHROPIC_API_KEY`` environment variable.
             summarize_model: Claude model used for abstractive summarisation.
@@ -144,18 +181,17 @@ class PromptCompressor:
     ) -> CompressResult:
         """Compress *prompt* to fit within :attr:`target_tokens`.
 
-        If *strategies* is given the strategies are applied in order until the
-        prompt fits (cascading multi-pass).  If *strategies* is omitted the
-        single :attr:`strategy` is applied.
-
-        When the prompt already fits within *target_tokens* it is returned
-        unchanged with strategy ``"none"``.
+        If *strategies* is given the list is applied in order until the prompt
+        fits (cascading multi-pass).  If *strategies* is omitted the single
+        :attr:`strategy` is applied.  When the prompt already fits it is
+        returned unchanged with ``strategy="none"``.  If no strategy succeeds
+        :attr:`Strategy.TRUNCATE` is applied as a guaranteed fallback.
 
         Args:
             prompt: The prompt text to compress.
             strategies: Ordered list of strategies to cascade.  The first
-                strategy that produces a result within *target_tokens* wins.
-                Falls back to :attr:`Strategy.TRUNCATE` if none succeed.
+                strategy that produces a result within :attr:`target_tokens`
+                wins.  If none succeeds, :attr:`Strategy.TRUNCATE` is used.
 
         Returns:
             :class:`CompressResult` with the compressed text and metrics.
@@ -167,12 +203,11 @@ class PromptCompressor:
                 original_tokens=original_tokens,
                 compressed_tokens=original_tokens,
                 savings_pct=0.0,
-                compressed_text=prompt,
+                text=prompt,
                 strategy="none",
             )
 
         pipeline = strategies if strategies is not None else [self.strategy]
-
         text = prompt
         used_strategy = self.strategy.value
 
@@ -182,12 +217,12 @@ class PromptCompressor:
             if self._est.count_tokens(text) <= self.target_tokens:
                 break
         else:
-            # Guarantee we always fit by truncating as a last resort
+            # Guarantee we always fit by hard-truncating as a last resort
             text = self._apply(Strategy.TRUNCATE, text)
             used_strategy = Strategy.TRUNCATE.value
 
         compressed_tokens = self._est.count_tokens(text)
-        savings = (
+        savings_pct = (
             round((original_tokens - compressed_tokens) / original_tokens * 100, 2)
             if original_tokens > 0
             else 0.0
@@ -196,67 +231,89 @@ class PromptCompressor:
         return CompressResult(
             original_tokens=original_tokens,
             compressed_tokens=compressed_tokens,
-            savings_pct=savings,
-            compressed_text=text,
+            savings_pct=savings_pct,
+            text=text,
             strategy=used_strategy,
         )
 
-    def get_cache_hints(self, prompt: str) -> list[str]:
+    def get_cache_hints(self, prompt: str) -> list[CacheHint]:
         """Identify the best ``cache_control`` breakpoint candidates in *prompt*.
 
-        Anthropic's prompt caching requires a minimum of
-        :data:`_MIN_CACHE_TOKENS` (~2 048) tokens before a breakpoint to be
-        cost-effective.  This method splits the prompt at structural boundaries
-        (section headings, XML tags, JSON blocks, horizontal rules) and returns
-        the segments whose token count meets the minimum threshold.
-
-        The returned strings are the *text of each cacheable segment*, in the
-        order they appear in the prompt.  Insert an Anthropic
-        ``{"cache_control": {"type": "ephemeral"}}`` marker after each one.
+        Anthropic's prompt caching requires at least :data:`_MIN_CACHE_TOKENS`
+        (~2 048) tokens before a breakpoint to be cost-effective.  This method
+        splits the prompt at structural boundaries (Markdown headings, XML tags,
+        JSON block starts, horizontal rules) and returns the segments whose
+        accumulated token count meets the minimum threshold.
 
         Args:
             prompt: The full prompt text to analyse.
 
         Returns:
-            List of text segments (substrings of *prompt*) that are good
-            candidates for ``cache_control`` breakpoints, ordered by position.
-            An empty list means no segment meets the minimum token threshold.
+            List of :class:`CacheHint` objects in the order they appear in
+            *prompt*.  Each hint identifies the cacheable text segment, its
+            character offsets within *prompt*, and its token count.  An empty
+            list means no segment meets the minimum token threshold.
         """
         split_points = self._find_split_points(prompt)
 
         if not split_points:
-            # No structural boundaries – check the whole prompt
-            if self._est.count_tokens(prompt) >= _MIN_CACHE_TOKENS:
-                return [prompt]
+            token_count = self._est.count_tokens(prompt)
+            if token_count >= _MIN_CACHE_TOKENS and not self._looks_dynamic(prompt):
+                return [
+                    CacheHint(
+                        text=prompt,
+                        start_char=0,
+                        end_char=len(prompt),
+                        tokens=token_count,
+                    )
+                ]
             return []
 
-        # Build segments between consecutive split points
         boundaries = sorted({0} | set(split_points) | {len(prompt)})
-        segments: list[str] = []
+        segments: list[tuple[int, int, str]] = []  # (start, end, text)
         for i in range(len(boundaries) - 1):
-            seg = prompt[boundaries[i] : boundaries[i + 1]]
-            segments.append(seg)
+            start = boundaries[i]
+            end = boundaries[i + 1]
+            segments.append((start, end, prompt[start:end]))
 
-        # Accumulate segments into candidate cache blocks
-        hints: list[str] = []
+        hints: list[CacheHint] = []
+        acc_start = 0
         accumulated = ""
         accumulated_tokens = 0
 
-        for seg in segments:
-            seg_tokens = self._est.count_tokens(seg)
-            accumulated += seg
+        for seg_start, seg_end, seg_text in segments:
+            seg_tokens = self._est.count_tokens(seg_text)
+            if not accumulated:
+                acc_start = seg_start
+            accumulated += seg_text
             accumulated_tokens += seg_tokens
 
             if accumulated_tokens >= _MIN_CACHE_TOKENS:
-                # Check that this section is "stable" (no template variables)
                 if not self._looks_dynamic(accumulated):
-                    hints.append(accumulated)
+                    hints.append(
+                        CacheHint(
+                            text=accumulated,
+                            start_char=acc_start,
+                            end_char=seg_end,
+                            tokens=accumulated_tokens,
+                        )
+                    )
                 accumulated = ""
                 accumulated_tokens = 0
 
         # Any remaining accumulated text that is large enough
-        if accumulated_tokens >= _MIN_CACHE_TOKENS and not self._looks_dynamic(accumulated):
-            hints.append(accumulated)
+        if accumulated_tokens >= _MIN_CACHE_TOKENS and not self._looks_dynamic(
+            accumulated
+        ):
+            last_end = segments[-1][1] if segments else len(prompt)
+            hints.append(
+                CacheHint(
+                    text=accumulated,
+                    start_char=acc_start,
+                    end_char=last_end,
+                    tokens=accumulated_tokens,
+                )
+            )
 
         return hints
 
@@ -310,9 +367,9 @@ class PromptCompressor:
     def _strip_comments(self, text: str) -> str:
         """Remove source-code comments from *text*.
 
-        Handles Python ``#`` comments, C++ ``//`` comments, and
-        C-style ``/* … */`` block comments.  Falls back to
-        :meth:`_ellipsis_middle` if the result still exceeds the target.
+        Handles Python ``#`` comments, C++ ``//`` comments, and C-style
+        ``/* … */`` block comments.  Falls back to :meth:`_ellipsis_middle`
+        if the result still exceeds :attr:`target_tokens`.
 
         Args:
             text: Input text (typically source code).
@@ -331,15 +388,15 @@ class PromptCompressor:
     def _sentence_trim(self, text: str) -> str:
         """Drop trailing sentences until *text* fits within :attr:`target_tokens`.
 
-        Splits on ``[.!?]`` followed by whitespace.  Falls back to
-        :meth:`_truncate` if trimming exhausts all sentences.
+        Splits on sentence-ending punctuation (``[.!?]``) followed by
+        whitespace.  Falls back to :meth:`_truncate` if trimming exhausts all
+        sentences.
 
         Args:
             text: Input text.
 
         Returns:
-            Trimmed text, or a hard-truncated version if no sentence boundary
-            produces a short enough result.
+            Trimmed text.
         """
         sentence_re = re.compile(r"(?<=[.!?])\s+")
         sentences = sentence_re.split(text)
@@ -380,9 +437,6 @@ class PromptCompressor:
     def _truncate(self, text: str) -> str:
         """Hard-truncate *text* to :attr:`target_tokens` at the token boundary.
 
-        This is always lossless with respect to the token budget but may cut
-        mid-sentence or mid-word.
-
         Args:
             text: Input text.
 
@@ -405,10 +459,10 @@ class PromptCompressor:
             text: Input text to summarise.
 
         Returns:
-            A concise summary that should fit within :attr:`target_tokens`.
+            A concise summary targeting :attr:`target_tokens`.
 
         Raises:
-            ImportError: If ``anthropic`` is not installed.
+            ImportError: If the ``anthropic`` package is not installed.
             anthropic.APIError: On API-level errors.
         """
         try:
@@ -469,7 +523,7 @@ class PromptCompressor:
         """Return ``True`` if *text* appears to contain template variables.
 
         Detects common placeholder patterns such as ``{{variable}}``,
-        ``{variable}``, ``<variable>``, ``$variable``, and ``%(variable)s``
+        ``{variable}``, ``<VARIABLE>``, ``${variable}``, and ``%(variable)s``
         that suggest the text changes between requests and is not worth caching.
 
         Args:
@@ -479,11 +533,11 @@ class PromptCompressor:
             Boolean indicating likely dynamism.
         """
         dynamic_patterns = [
-            r"\{\{[^}]+\}\}",      # Jinja2 / Handlebars {{var}}
-            r"\{[a-zA-Z_]\w*\}",   # Python f-string / .format() {var}
-            r"<[A-Z_][A-Z_0-9]*>", # Placeholder <VARIABLE>
-            r"\$\{[^}]+\}",        # Shell / JS template ${var}
-            r"%\([^)]+\)[sd]",     # %-style Python %(name)s
+            r"\{\{[^}]+\}\}",       # Jinja2 / Handlebars {{var}}
+            r"\{[a-zA-Z_]\w*\}",    # Python f-string / .format() {var}
+            r"<[A-Z_][A-Z_0-9]*>",  # Placeholder <VARIABLE>
+            r"\$\{[^}]+\}",         # Shell / JS template ${var}
+            r"%\([^)]+\)[sd]",      # %-style Python %(name)s
         ]
         for pat in dynamic_patterns:
             if re.search(pat, text):
