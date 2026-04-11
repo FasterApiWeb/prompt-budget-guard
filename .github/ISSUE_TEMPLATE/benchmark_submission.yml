@@ -1,0 +1,25 @@
+name: Benchmark submission
+description: Share timing or token-economics numbers
+labels: ["benchmark"]
+body:
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: CPU, OS, Python version, commit SHA
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command line
+      description: Exact script invocation
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Results
+      description: Before/after tokens, savings %, wall time
+    validations:
+      required: true

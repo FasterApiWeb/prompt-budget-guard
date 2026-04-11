@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 dependencies = [
     "fastmcp>=2.0",
     "pydantic>=2.0",
+    "prompt-budget-guard>=0.1.0",
 ]
 
 [project.optional-dependencies]

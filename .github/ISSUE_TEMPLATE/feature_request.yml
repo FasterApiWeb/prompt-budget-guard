@@ -1,0 +1,29 @@
+name: Feature request
+description: Propose a capability
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Primary surface
+      options:
+        - core library
+        - CLI
+        - VS Code extension
+        - MCP server
+        - docs / DX
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / motivation
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: What would “done” look like?
+    validations:
+      required: true

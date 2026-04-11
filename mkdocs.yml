@@ -1,0 +1,36 @@
+site_name: Prompt Budget Guard
+site_description: Token cost layer — CLI, VS Code, MCP
+repo_url: https://github.com/FasterApiWeb/prompt-budget-guard
+repo_name: FasterApiWeb/prompt-budget-guard
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  palette:
+    - scheme: slate
+      primary: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Dark mode
+    - scheme: default
+      primary: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Light mode
+  features:
+    - navigation.tabs
+    - content.code.copy
+
+nav:
+  - Home: index.md
+  - Quickstart: quickstart.md
+  - CLI reference: cli-reference.md
+  - VS Code extension: vscode-extension.md
+  - MCP reference: mcp-reference.md
+  - Contributing: CONTRIBUTING.md
+
+markdown_extensions:
+  - pymdownx.superfences
+  - tables
+
+strict: true

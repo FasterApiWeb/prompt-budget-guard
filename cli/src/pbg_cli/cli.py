@@ -9,6 +9,7 @@ import importlib.resources
 import io
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -574,36 +575,126 @@ def export_cmd(as_csv: bool, as_json: bool, since: str | None) -> None:
     click.echo(buf.getvalue(), nl=False)
 
 
+def _claude_mcp_json_path() -> Path:
+    if platform.system() == "Windows":
+        base = os.environ.get("APPDATA")
+        if not base:
+            return Path.home() / "Claude" / "mcp.json"
+        return Path(base) / "Claude" / "mcp.json"
+    return Path.home() / ".config" / "claude" / "mcp.json"
+
+
+def _configure_claude_mcp_json(*, dry_run: bool) -> None:
+    path = _claude_mcp_json_path()
+    entry = {"prompt-budget-guard": {"command": "pbg", "args": ["serve"]}}
+    if dry_run:
+        console.print(f"Would ensure MCP config at [cyan]{path}[/cyan]")
+        console.print(f"Would set entry: {json.dumps(entry, indent=2)}")
+        console.print("[green]MCP configured. Restart Claude Code.[/green] (dry-run)")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                data = raw
+        except json.JSONDecodeError:
+            console.print(f"[yellow]Replacing invalid JSON at {path}[/yellow]")
+    servers_raw = data.get("mcpServers")
+    if isinstance(servers_raw, dict):
+        servers = servers_raw
+    else:
+        servers = {}
+        data["mcpServers"] = servers
+    servers["prompt-budget-guard"] = {"command": "pbg", "args": ["serve"]}
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    console.print(f"Wrote MCP server entry to [cyan]{path}[/cyan]")
+    console.print("[green]MCP configured. Restart Claude Code.[/green]")
+
+
+def _find_vscode_cli() -> str | None:
+    for name in ("code", "code-insiders"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _install_vscode_extension_from_vsix(*, dry_run: bool) -> None:
+    vsix = _repo_root() / "vscode-extension" / "prompt-budget-guard.vsix"
+    cli = _find_vscode_cli()
+    if not cli:
+        msg = "[yellow]VS Code CLI not found. Install the `code` shell command.[/yellow]"
+        console.print(msg)
+        return
+    if not vsix.is_file():
+        console.print(
+            "[yellow]Extension VSIX not found at[/yellow] "
+            f"[cyan]{vsix}[/cyan].\n"
+            "Build it from the repo root:\n"
+            "  cd vscode-extension && npm ci && npm run package\n"
+            "Then re-run: [bold]pbg install --vscode[/bold]",
+        )
+        return
+    cmd = [cli, "--install-extension", str(vsix)]
+    if dry_run:
+        console.print("Would run: " + " ".join(cmd))
+        return
+    subprocess.check_call(cmd)
+    console.print(f"Installed extension from [cyan]{vsix}[/cyan]")
+
+
 @main.command("install")
 @click.option(
     "--claude-code",
     is_flag=True,
-    help="Also try: pip install claude-code (may not be on PyPI).",
+    help="Configure Claude Code MCP (mcp.json) for `pbg serve`.",
 )
-@click.option("--dry-run", is_flag=True)
-def install_cmd(claude_code: bool, dry_run: bool) -> None:
-    """Install or verify Python dependencies for pbg."""
+@click.option(
+    "--vscode",
+    "vscode_ext",
+    is_flag=True,
+    help="Install the VSIX via the code / code-insiders CLI when available.",
+)
+@click.option("--all", "install_all", is_flag=True, help="Configure Claude MCP and install VSIX.")
+@click.option("--dry-run", is_flag=True, help="Print actions without writing files or installing.")
+def install_cmd(
+    claude_code: bool,
+    vscode_ext: bool,
+    install_all: bool,
+    dry_run: bool,
+) -> None:
+    """Install Python deps for pbg; optionally wire Claude MCP and VS Code."""
+    do_mcp = install_all or claude_code
+    do_vs = install_all or vscode_ext
+
     pkgs = ["anthropic", "tiktoken", "fastmcp", "rich", "click"]
     cmd = [sys.executable, "-m", "pip", "install", *pkgs]
     if dry_run:
-        console.print("Would run: " + " ".join(cmd))
-        if claude_code:
-            console.print("(would also try: pip install claude-code)")
-        return
-    subprocess.check_call(cmd)
+        console.print("[dim]Would run:[/dim] " + " ".join(cmd))
+    else:
+        subprocess.check_call(cmd)
     core_dir = _repo_root() / "core"
     if (core_dir / "pyproject.toml").is_file():
-        subprocess.check_call(
-            [sys.executable, "-m", "pip", "install", "-e", str(core_dir)],
-        )
-    if claude_code:
-        try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "claude-code"])
-        except subprocess.CalledProcessError:
-            msg = (
-                "[yellow]Optional 'claude-code' not on PyPI; see Anthropic install docs.[/yellow]"
-            )
-            console.print(msg)
+        ed = [sys.executable, "-m", "pip", "install", "-e", str(core_dir)]
+        if dry_run:
+            console.print("[dim]Would run:[/dim] " + " ".join(ed))
+        else:
+            subprocess.check_call(ed)
+    mcp_dir = _repo_root() / "mcp"
+    if (mcp_dir / "pyproject.toml").is_file():
+        em = [sys.executable, "-m", "pip", "install", "-e", str(mcp_dir)]
+        if dry_run:
+            console.print("[dim]Would run:[/dim] " + " ".join(em))
+        else:
+            subprocess.check_call(em)
+
+    if do_mcp:
+        _configure_claude_mcp_json(dry_run=dry_run)
+
+    if do_vs:
+        _install_vscode_extension_from_vsix(dry_run=dry_run)
 
 
 @main.command("serve")
