@@ -55,6 +55,8 @@ Issues = "https://github.com/fasterapiweb/prompt-budget-guard/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/prompt_budget_guard"]
+# Include the SQL schema file so migration.py can read it at runtime.
+artifacts = ["src/prompt_budget_guard/core/schema.sql"]
 
 [tool.hatch.build.targets.sdist]
 include = [
