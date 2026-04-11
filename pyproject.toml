@@ -70,6 +70,10 @@ warn_unused_configs = true
 ignore_missing_imports = true
 files = ["core/src/prompt_budget_guard", "cli/src/pbg_cli", "mcp/src/pbg_mcp"]
 
+[[tool.mypy.overrides]]
+module = "pbg_mcp.*"
+disable_error_code = ["untyped-decorator"]
+
 # ---------------------------------------------------------------------------
 # Pytest
 # ---------------------------------------------------------------------------
