@@ -8,6 +8,7 @@ import { GutterDecorator } from "./gutterDecorator";
 import { registerHoverProvider } from "./hoverProvider";
 import { pbgExecSync, resolvePbgExecutable } from "./pbgClient";
 import { openDashboardInSimpleBrowser, StatusBarController } from "./statusBar";
+import { SessionWatcher } from "./sessionWatcher";
 
 interface BudgetCheckJson {
   readonly pct_used: number;
@@ -90,6 +91,16 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const status = new StatusBarController(runBudgetNotifications);
   context.subscriptions.push(status);
+
+  // Live session cost from ~/.claude/projects/**/*.jsonl
+  const sessionWatcher = new SessionWatcher();
+  context.subscriptions.push(sessionWatcher);
+  context.subscriptions.push(
+    sessionWatcher.onStatsUpdate((stats) => {
+      status.setSessionStats(stats);
+    }),
+  );
+  sessionWatcher.start();
 
   context.subscriptions.push(registerHoverProvider());
 

@@ -300,6 +300,162 @@ def compress_cmd(prompt: str, show_diff: bool, target_tokens: int | None) -> Non
     console.print(res.text)
 
 
+@main.command("diff")
+@click.argument("prompt_or_file", required=False, default="")
+@click.option(
+    "--file",
+    "file_path",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Read prompt from file.",
+)
+@click.option("--stdin", "from_stdin", is_flag=True, help="Read prompt from stdin pipe.")
+@click.option(
+    "--model",
+    type=click.Choice(["haiku", "sonnet", "opus"]),
+    default="sonnet",
+    show_default=True,
+)
+@click.option("--show-text", is_flag=True, help="Show unified diff of original vs compressed.")
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON.")
+def diff_cmd(
+    prompt_or_file: str,
+    file_path: Path | None,
+    from_stdin: bool,
+    model: str,
+    show_text: bool,
+    as_json: bool,
+) -> None:
+    """Side-by-side token diff: original vs compressed prompt.
+
+    \b
+    Usage:
+      pbg diff "your prompt text" [--model sonnet] [--show-text]
+      pbg diff --file system_prompt.txt
+      pbg diff --stdin   (reads from pipe)
+    """
+    # Resolve input text
+    text = ""
+    if from_stdin or (not prompt_or_file and not file_path and not sys.stdin.isatty()):
+        text = sys.stdin.read()
+    elif file_path is not None:
+        text = file_path.read_text(encoding="utf-8")
+    elif prompt_or_file:
+        p = Path(prompt_or_file)
+        try:
+            is_file = p.is_file()
+        except OSError:
+            is_file = False
+        text = p.read_text(encoding="utf-8") if is_file else prompt_or_file
+
+    if not text.strip():
+        raise click.UsageError("Provide PROMPT, --file, or pipe on --stdin.")
+
+    # Resolve model
+    fam = _resolve_model(model)
+    model_id = MODEL_IDS[fam]
+
+    # Estimate original tokens and cost
+    est = TokenEstimator(model=model_id)
+    orig_tokens = est.count_tokens(text)
+    orig_result = est.estimate(text, model_id)
+    cost_original = orig_result.cost_usd
+
+    # Compress
+    pc = PromptCompressor(
+        target_tokens=max(256, orig_tokens // 2),
+        model=model_id,
+        strategy=Strategy.ELLIPSIS_MIDDLE,
+    )
+    res = pc.compress(text)
+    compressed_tokens = res.compressed_tokens
+    cost_compressed = est.estimate(res.text, model_id).cost_usd
+    savings_pct = res.savings_pct
+    cost_savings = max(0.0, cost_original - cost_compressed)
+
+    # Cache eligibility: use structural hints if available, else threshold check
+    cache_min = 1_024
+    hints = pc.get_cache_hints(text)
+    if hints:
+        cache_eligible_tokens = sum(h.tokens for h in hints)
+    elif orig_tokens >= cache_min:
+        cache_eligible_tokens = orig_tokens
+    else:
+        cache_eligible_tokens = 0
+
+    if as_json:
+        payload = {
+            "original_tokens": orig_tokens,
+            "compressed_tokens": compressed_tokens,
+            "savings_pct": round(savings_pct, 2),
+            "cost_original": round(cost_original, 8),
+            "cost_compressed": round(cost_compressed, 8),
+            "cost_savings": round(cost_savings, 8),
+            "cache_eligible_tokens": cache_eligible_tokens,
+        }
+        click.echo(json.dumps(payload, indent=2))
+        return
+
+    # Build rich panel table
+    bar_width = 10
+
+    def _filled_bar(pct: float) -> str:
+        filled = round(max(0.0, min(100.0, pct)) / 100.0 * bar_width)
+        return "█" * filled + " " * (bar_width - filled)
+
+    def _ghost_bar(pct: float) -> str:
+        filled = round(max(0.0, min(100.0, pct)) / 100.0 * bar_width)
+        return "░" * filled + " " * (bar_width - filled)
+
+    comp_pct = (compressed_tokens / orig_tokens * 100.0) if orig_tokens > 0 else 0.0
+
+    table = Table(box=box.ROUNDED, show_header=False, padding=(0, 1))
+    table.add_column("Label", style="bold", min_width=12)
+    table.add_column("Tokens", justify="right", min_width=11)
+    table.add_column("Cost", justify="right", min_width=9)
+    table.add_column("Bar", min_width=12)
+    table.add_column("Pct", justify="right", min_width=5)
+
+    table.add_row(
+        "ORIGINAL",
+        f"{orig_tokens:,} tokens",
+        _fmt_money(cost_original),
+        Text(_filled_bar(100.0), style="green"),
+        "100%",
+    )
+    table.add_row(
+        "COMPRESSED",
+        f"{compressed_tokens:,} tokens",
+        _fmt_money(cost_compressed),
+        Text(_filled_bar(comp_pct), style="cyan"),
+        f"{comp_pct:.0f}%",
+    )
+    table.add_row(
+        "SAVINGS",
+        f"{res.tokens_saved:,} tokens",
+        _fmt_money(cost_savings),
+        Text(_ghost_bar(savings_pct), style="yellow"),
+        f"{savings_pct:.0f}%",
+    )
+
+    console.print(table)
+
+    if cache_eligible_tokens > 0:
+        console.print(
+            f"Cache hint: first [cyan]{cache_eligible_tokens:,}[/cyan] tokens are "
+            "cache-eligible (saves ~90% on repeat calls)"
+        )
+
+    if show_text:
+        diff_lines = difflib.unified_diff(
+            text.splitlines(keepends=True),
+            res.text.splitlines(keepends=True),
+            fromfile="original",
+            tofile="compressed",
+        )
+        console.print("".join(diff_lines), end="")
+
+
 @main.command("dashboard")
 @click.option(
     "--data-dir",
