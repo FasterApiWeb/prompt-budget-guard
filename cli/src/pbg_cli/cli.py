@@ -5,12 +5,12 @@ from __future__ import annotations
 import contextlib
 import csv
 import difflib
-import re
 import importlib.resources
 import io
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -293,13 +293,14 @@ def suggest_model_cmd(prompt: str, as_json: bool) -> None:
         return
 
     rec_cost = next((m["cost_usd"] for m in models_list if m["family"] == recommended), 0.0)
+    rec_id = MODEL_IDS[recommended]
     console.print(
         Panel(
-            f"[bold green]Recommended:[/bold green] {recommended.title()} ({MODEL_IDS[recommended]})\n"
+            f"[bold green]Recommended:[/bold green] {recommended.title()} ({rec_id})\n"
             f"[dim]Reason:[/dim] {reason}\n"
             f"[dim]Tokens:[/dim] {tokens}\n"
             f"[dim]Estimated cost:[/dim] {_fmt_money(rec_cost)}\n"
-            f"[dim]CLI flag:[/dim] --model {MODEL_IDS[recommended]}",
+            f"[dim]CLI flag:[/dim] --model {rec_id}",
             title="pbg: Model Recommendation",
             box=box.ROUNDED,
         )
