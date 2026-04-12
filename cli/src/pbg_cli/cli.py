@@ -346,10 +346,7 @@ def diff_cmd(
             is_file = p.is_file()
         except OSError:
             is_file = False
-        if is_file:
-            text = p.read_text(encoding="utf-8")
-        else:
-            text = prompt_or_file
+        text = p.read_text(encoding="utf-8") if is_file else prompt_or_file
 
     if not text.strip():
         raise click.UsageError("Provide PROMPT, --file, or pipe on --stdin.")
@@ -377,11 +374,11 @@ def diff_cmd(
     cost_savings = max(0.0, cost_original - cost_compressed)
 
     # Cache eligibility: use structural hints if available, else threshold check
-    _CACHE_MIN = 1_024
+    cache_min = 1_024
     hints = pc.get_cache_hints(text)
     if hints:
         cache_eligible_tokens = sum(h.tokens for h in hints)
-    elif orig_tokens >= _CACHE_MIN:
+    elif orig_tokens >= cache_min:
         cache_eligible_tokens = orig_tokens
     else:
         cache_eligible_tokens = 0
@@ -400,17 +397,15 @@ def diff_cmd(
         return
 
     # Build rich panel table
-    _BAR_WIDTH = 10
+    bar_width = 10
 
     def _filled_bar(pct: float) -> str:
-        """Solid blocks proportional to pct (0–100)."""
-        filled = round(max(0.0, min(100.0, pct)) / 100.0 * _BAR_WIDTH)
-        return "█" * filled + " " * (_BAR_WIDTH - filled)
+        filled = round(max(0.0, min(100.0, pct)) / 100.0 * bar_width)
+        return "█" * filled + " " * (bar_width - filled)
 
     def _ghost_bar(pct: float) -> str:
-        """Ghost/dim blocks proportional to pct (0–100) — for savings row."""
-        filled = round(max(0.0, min(100.0, pct)) / 100.0 * _BAR_WIDTH)
-        return "░" * filled + " " * (_BAR_WIDTH - filled)
+        filled = round(max(0.0, min(100.0, pct)) / 100.0 * bar_width)
+        return "░" * filled + " " * (bar_width - filled)
 
     comp_pct = (compressed_tokens / orig_tokens * 100.0) if orig_tokens > 0 else 0.0
 
