@@ -1,7 +1,9 @@
-"""FastMCP server: eight tools for tokens, packing, compression, spend, and budgets."""
+"""FastMCP server: nine tools for tokens, packing, compression, spend, budgets, and sessions."""
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
@@ -13,6 +15,7 @@ from pydantic import Field
 
 from prompt_budget_guard.compressor import PromptCompressor, Strategy
 from prompt_budget_guard.estimator import TokenEstimator, get_pricing
+from prompt_budget_guard.log_reader import ClaudeLogReader
 from prompt_budget_guard.packer import ContextPacker
 from prompt_budget_guard.tracker import Surface, UsageRecord, UsageTracker
 
@@ -25,7 +28,9 @@ mcp = FastMCP(
     instructions=(
         "Prompt Budget Guard: estimate tokens and cost, pack files into a budget, "
         "compress prompts, summarize spend, check budgets, log usage, suggest models, "
-        "and surface cache hints. Each tool call is logged to SQLite with surface=mcp."
+        "surface cache hints, and read live session stats from Claude Code JSONL logs. "
+        "Call read_session_tool to inspect your own token burn mid-session and "
+        "self-regulate context length. Each tool call is logged to SQLite with surface=mcp."
     ),
 )
 
@@ -456,6 +461,196 @@ def get_cache_hints_tool(
     return {
         "cacheable_sections": sections,
         "potential_savings_pct": potential,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Session log helpers (used by read_session_tool)
+# ---------------------------------------------------------------------------
+
+
+def _read_jsonl_meta(path: Path) -> tuple[datetime | None, datetime | None, int]:
+    """Single-pass scan of a JSONL session file.
+
+    Returns ``(first_ts, last_ts, turn_count)`` where *turn_count* is the
+    number of ``type=user`` lines (i.e. human turns).
+    """
+    times: list[datetime] = []
+    turns = 0
+    try:
+        with path.open(encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    obj: dict[str, Any] = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("type") == "user":
+                    turns += 1
+                msg = obj.get("message")
+                ts_raw = (msg.get("timestamp") if isinstance(msg, dict) else None) or obj.get(
+                    "timestamp"
+                )
+                if ts_raw is None:
+                    continue
+                s = str(ts_raw).strip()
+                if not s:
+                    continue
+                try:
+                    times.append(datetime.fromisoformat(s.replace("Z", "+00:00")))
+                except ValueError:
+                    with contextlib.suppress(ValueError, OSError):
+                        times.append(datetime.fromtimestamp(float(ts_raw), tz=UTC))
+    except OSError:
+        pass
+    if not times:
+        return None, None, turns
+    return min(times), max(times), turns
+
+
+def _compute_cache_savings_usd(model: str, cache_hits: int) -> float:
+    """USD saved by serving *cache_hits* tokens from cache vs. full input price.
+
+    Cache reads are billed at 10 % of the normal input rate, so the saving
+    per token is 90 % of the input rate.
+    """
+    if cache_hits <= 0:
+        return 0.0
+    pricing = get_pricing()
+    costs = pricing.get(model)
+    if costs is None:
+        lower = model.lower()
+        for fam in ("haiku", "sonnet", "opus"):
+            if fam in lower:
+                costs = pricing.get(fam)
+                break
+    if costs is None:
+        return 0.0
+    inp_per_m = float(costs["in"])
+    return round(cache_hits * inp_per_m * 0.90 / 1_000_000, 8)
+
+
+# ---------------------------------------------------------------------------
+# Tool 9: read_session_tool
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def read_session_tool(
+    session_id: Annotated[
+        str | None,
+        Field(description="Specific session UUID (stem of the .jsonl filename)."),
+    ] = None,
+    project: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Filter sessions by project name "
+                "(substring match against the directory in the JSONL path)."
+            )
+        ),
+    ] = None,
+    latest: Annotated[
+        bool,
+        Field(
+            description=(
+                "Return the most recently modified session. "
+                "This is the default when no session_id is supplied."
+            )
+        ),
+    ] = False,
+) -> dict[str, Any]:
+    """Read live token usage, cost, and burn-rate stats from Claude Code JSONL logs.
+
+    Designed for Claude Code to introspect its **own** token consumption
+    mid-session and self-regulate context length before hitting expensive
+    context limits.  ``estimated_session_end_cost`` projects current spend
+    forward by one more hour at the observed burn rate.
+    """
+    _ = latest  # selecting the newest session is the default when session_id is absent
+    reader = ClaudeLogReader()
+    sessions = reader.find_sessions()  # already sorted newest-first
+
+    if not sessions:
+        return {
+            "error": (
+                "No Claude Code session logs found under "
+                "~/.claude/projects or ~/.config/claude/projects."
+            )
+        }
+
+    # Optional project filter (substring match on path + project_name)
+    if project:
+        proj_lower = project.lower()
+        sessions = [
+            s
+            for s in sessions
+            if proj_lower in s.project_name.lower() or proj_lower in str(s.path).lower()
+        ]
+        if not sessions:
+            return {"error": f"No sessions found matching project: {project!r}"}
+
+    # Session selection
+    if session_id:
+        matches = [s for s in sessions if s.session_id == session_id]
+        if not matches:
+            preview = [s.session_id for s in sessions[:5]]
+            return {
+                "error": f"Session {session_id!r} not found.",
+                "available_sessions": preview,
+            }
+        meta = matches[0]
+    else:
+        meta = sessions[0]  # newest
+
+    # Parse full stats via ClaudeLogReader
+    stats = reader.parse_session(meta.path)
+
+    # Extract timestamps and turn count in a single pass
+    first_ts, last_ts, turn_count = _read_jsonl_meta(meta.path)
+
+    # Fallback to file mtime when JSONL contains no embedded timestamps
+    mtime_dt = datetime.fromtimestamp(meta.last_modified, tz=UTC)
+    if last_ts is None:
+        last_ts = mtime_dt
+    if first_ts is None:
+        first_ts = (
+            last_ts - timedelta(minutes=stats.duration_minutes)
+            if stats.duration_minutes > 0
+            else last_ts
+        )
+
+    # Dominant model (most tokens in + out)
+    model = "claude-sonnet-4-6"
+    if stats.model_breakdown:
+        model = max(
+            stats.model_breakdown.items(),
+            key=lambda x: x[1]["tokens_in"] + x[1]["tokens_out"],
+        )[0]
+
+    cache_savings_usd = _compute_cache_savings_usd(model, stats.cache_hits)
+
+    duration_hours = stats.duration_minutes / 60.0
+    burn_rate_per_hour = round(stats.cost_usd / duration_hours, 8) if duration_hours > 0 else 0.0
+    # Project: current spend + one more hour at the current burn rate
+    estimated_session_end_cost = round(stats.cost_usd + burn_rate_per_hour, 8)
+
+    return {
+        "session_id": meta.session_id,
+        "project": meta.project_name,
+        "started_at": first_ts.isoformat(),
+        "last_activity": last_ts.isoformat(),
+        "total_tokens_in": stats.total_in,
+        "total_tokens_out": stats.total_out,
+        "cache_hits": stats.cache_hits,
+        "cache_savings_usd": cache_savings_usd,
+        "cost_usd": stats.cost_usd,
+        "model": model,
+        "turn_count": turn_count,
+        "burn_rate_per_hour": burn_rate_per_hour,
+        "estimated_session_end_cost": estimated_session_end_cost,
     }
 
 

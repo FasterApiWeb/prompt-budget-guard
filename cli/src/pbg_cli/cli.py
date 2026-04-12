@@ -860,7 +860,12 @@ def _configure_claude_mcp_json(*, dry_run: bool) -> None:
     servers["prompt-budget-guard"] = {"command": "pbg", "args": ["serve"]}
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
     console.print(f"Wrote MCP server entry to [cyan]{path}[/cyan]")
-    console.print("[green]MCP configured. Restart Claude Code.[/green]")
+    console.print(
+        "[green]MCP configured. Restart Claude Code.[/green]\n"
+        "Available tools: estimate_tokens, pack_context, compress_prompt, "
+        "get_spend_summary, check_budget, log_usage, suggest_model, "
+        "get_cache_hints, [bold]read_session[/bold] (live JSONL session stats)."
+    )
 
 
 def _find_vscode_cli() -> str | None:
