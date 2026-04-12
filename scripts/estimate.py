@@ -71,13 +71,7 @@ def _load_pricing() -> dict[str, dict[str, float | int]]:
         if not path.is_file():
             continue
         try:
-            if sys.version_info >= (3, 11):
-                import tomllib
-            else:
-                try:
-                    import tomllib  # type: ignore[import,no-redef]
-                except ImportError:
-                    import tomli as tomllib  # type: ignore[import,no-redef]
+            import tomllib
 
             with path.open("rb") as fh:
                 data = tomllib.load(fh)

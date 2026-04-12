@@ -60,11 +60,11 @@ _CHARS_PER_TOKEN = 4.0
 # Lazy tiktoken encoder (warns once on fallback, silent thereafter)
 # ---------------------------------------------------------------------------
 
-_enc: "tiktoken.Encoding | None" = None
+_enc: tiktoken.Encoding | None = None
 _enc_tried = False
 
 
-def _get_encoder() -> "tiktoken.Encoding | None":
+def _get_encoder() -> tiktoken.Encoding | None:
     global _enc, _enc_tried
     if _enc_tried:
         return _enc
@@ -194,8 +194,8 @@ def score_files(
     if not query_terms:
         return {path: 0.0 for path, _ in file_data}
 
-    N = len(file_data)
-    if N == 0:
+    n_docs = len(file_data)
+    if n_docs == 0:
         return {}
 
     # --- term frequencies (normalised) per document ---
@@ -222,7 +222,7 @@ def score_files(
 
     # --- smoothed IDF ---
     idf: dict[str, float] = {
-        t: math.log((N + 1) / (df.get(t, 0) + 1)) for t in query_terms
+        t: math.log((n_docs + 1) / (df.get(t, 0) + 1)) for t in query_terms
     }
 
     # --- raw TF-IDF score with path bonus ---
@@ -238,7 +238,7 @@ def score_files(
     # --- normalise to [0, 1] ---
     max_score = max(raw_scores.values()) if raw_scores else 0.0
     if max_score <= 0.0:
-        return {p: 0.0 for p in raw_scores}
+        return dict.fromkeys(raw_scores, 0.0)
     return {p: s / max_score for p, s in raw_scores.items()}
 
 
