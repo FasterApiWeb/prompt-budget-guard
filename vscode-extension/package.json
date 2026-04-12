@@ -23,8 +23,21 @@
       {
         "command": "pbg.setBudget",
         "title": "Prompt Budget Guard: Set daily token budget"
+      },
+      {
+        "command": "pbg.recommendModel",
+        "title": "pbg: Recommend Model"
       }
     ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "pbg.recommendModel",
+          "when": "editorHasSelection",
+          "group": "pbg@1"
+        }
+      ]
+    },
     "configuration": {
       "title": "Prompt Budget Guard",
       "properties": {

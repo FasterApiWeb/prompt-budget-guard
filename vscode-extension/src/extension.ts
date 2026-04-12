@@ -6,6 +6,7 @@ import * as vscode from "vscode";
 
 import { GutterDecorator } from "./gutterDecorator";
 import { registerHoverProvider } from "./hoverProvider";
+import { registerModelRecommenderCodeLens, registerRecommendModelCommand } from "./modelRecommender";
 import { pbgExecSync, resolvePbgExecutable } from "./pbgClient";
 import { openDashboardInSimpleBrowser, StatusBarController } from "./statusBar";
 import { SessionWatcher } from "./sessionWatcher";
@@ -103,6 +104,9 @@ export function activate(context: vscode.ExtensionContext): void {
   sessionWatcher.start();
 
   context.subscriptions.push(registerHoverProvider());
+
+  context.subscriptions.push(registerRecommendModelCommand());
+  context.subscriptions.push(...registerModelRecommenderCodeLens());
 
   context.subscriptions.push(
     vscode.commands.registerCommand("pbg.estimate", async () => {

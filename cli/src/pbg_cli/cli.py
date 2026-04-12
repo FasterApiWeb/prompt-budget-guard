@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import difflib
+import re
 import importlib.resources
 import io
 import json
@@ -220,6 +221,97 @@ def estimate_cmd(prompt: str, model: str, compare: bool, as_json: bool, dry_run:
     util = r.utilization_pct
     pct = util * 100 if util is not None else None
     console.print(_window_bar(pct / 100.0 if pct is not None else None))
+
+
+_CODE_RE = re.compile(
+    r"```|def |class |function |import |#include|SELECT |FROM |WHERE ",
+)
+_MULTI_FILE_RE = re.compile(
+    r"\b(files?|path|module|component|import|require)\b.{0,60}\b(and|multiple|several|across)\b",
+    re.IGNORECASE,
+)
+_ARCHITECT_RE = re.compile(
+    r"\b(analyze|architect|design|compare|refactor|evaluate|review|optimize)\b",
+    re.IGNORECASE,
+)
+
+
+def _suggest_model_logic(text: str) -> tuple[str, str]:
+    """Return (family, reason) for the best Claude model given complexity signals."""
+    words = text.split()
+    word_count = len(words)
+    has_code = bool(_CODE_RE.search(text))
+    has_multi_file = bool(_MULTI_FILE_RE.search(text))
+    has_architect = bool(_ARCHITECT_RE.search(text))
+
+    if has_code and has_architect:
+        return "opus", "Code combined with architectural-complexity keywords detected"
+    if has_code or has_multi_file:
+        return "sonnet", "Code or multi-file context detected — reasoning model recommended"
+    if has_architect:
+        return "sonnet", "Analytical/architectural keywords detected"
+    if word_count < 100:
+        return "haiku", f"Short simple question ({word_count} words, no code)"
+    return "sonnet", f"Moderate complexity ({word_count} words)"
+
+
+@main.command("suggest_model")
+@click.argument("prompt", required=False, default="")
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON on stdout.")
+def suggest_model_cmd(prompt: str, as_json: bool) -> None:
+    """Recommend the best Claude model family for PROMPT based on complexity signals."""
+    text = prompt
+    if not text and not sys.stdin.isatty():
+        text = sys.stdin.read()
+    if not text.strip():
+        raise click.UsageError("Provide PROMPT or pipe text on stdin.")
+
+    recommended, reason = _suggest_model_logic(text)
+    compare = _estimate_compare_json(text)
+    models_list: list[dict[str, Any]] = compare["models"]
+    tokens: int = models_list[0]["tokens"] if models_list else 0
+
+    result: dict[str, Any] = {
+        "recommended": recommended,
+        "recommended_id": MODEL_IDS[recommended],
+        "recommended_flag": f"--model {MODEL_IDS[recommended]}",
+        "reason": reason,
+        "tokens": tokens,
+        "models": [
+            {
+                "family": m["family"],
+                "model": m["model"],
+                "tokens": m["tokens"],
+                "cost_usd": m["cost_usd"],
+            }
+            for m in models_list
+        ],
+    }
+
+    if as_json:
+        click.echo(json.dumps(result, indent=2))
+        return
+
+    rec_cost = next((m["cost_usd"] for m in models_list if m["family"] == recommended), 0.0)
+    console.print(
+        Panel(
+            f"[bold green]Recommended:[/bold green] {recommended.title()} ({MODEL_IDS[recommended]})\n"
+            f"[dim]Reason:[/dim] {reason}\n"
+            f"[dim]Tokens:[/dim] {tokens}\n"
+            f"[dim]Estimated cost:[/dim] {_fmt_money(rec_cost)}\n"
+            f"[dim]CLI flag:[/dim] --model {MODEL_IDS[recommended]}",
+            title="pbg: Model Recommendation",
+            box=box.ROUNDED,
+        )
+    )
+    tbl = Table(title="All models", box=box.SIMPLE)
+    tbl.add_column("Model")
+    tbl.add_column("Tokens", justify="right")
+    tbl.add_column("Cost (est.)", justify="right")
+    for m in models_list:
+        style = "bold green" if m["family"] == recommended else ""
+        tbl.add_row(m["family"].title(), str(m["tokens"]), _fmt_money(m["cost_usd"]), style=style)
+    console.print(tbl)
 
 
 @main.command("pack")
