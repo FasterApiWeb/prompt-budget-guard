@@ -10,17 +10,37 @@ Estimate tokens and dollars before you send, pack files into a budget, track spe
 [![CI](https://github.com/FasterApiWeb/prompt-budget-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/FasterApiWeb/prompt-budget-guard/actions/workflows/ci.yml)
 [![PyPI downloads](https://img.shields.io/pypi/dm/prompt-budget-guard)](https://pypi.org/project/prompt-budget-guard/)
 [![VSIX](https://img.shields.io/badge/VSIX-0.1.0-blue)](https://github.com/FasterApiWeb/prompt-budget-guard/releases) <!-- version matches vscode-extension/package.json -->
+[![Not a log reader](https://img.shields.io/badge/not_a-log_reader-red)](#why-not-x)
 
-## Why not only LangSmith / Helicone?
+## Why not X?
 
-| | **Prompt Budget Guard** | **Typical hosted tracing** |
-|---|:---:|:---:|
-| Works fully **offline** (local DB, local `pbg`) | Yes | No |
-| **IDE-native** gutter, status bar, hover | Yes | Rare |
-| **Single binary** / PyInstaller CLI | Yes | N/A |
-| **Pre-send** cost estimate (no API round-trip) | Yes | Usually post-hoc |
+### Why not caveman?
 
-Hosted tools excel at trace search and team dashboards. This repo optimizes for *decision time*: the moment you choose model, trim context, or stop for the day.
+- caveman compresses Claude's OUTPUT style — it acts after your input tokens are spent
+- pbg compresses your INPUT before the call — saves money on the input side
+- caveman has no tracking, no budgets, no file packing, no VS Code integration
+- caveman + pbg are complementary: use both for maximum savings
+
+### Why not Claude Token Monitor / Code Usage Tracker / similar extensions?
+
+- All existing VS Code Claude extensions are JSONL log readers
+- They report what already happened — no pre-send estimation
+- None of them can compress prompts or pack file context
+- pbg does all three: pre-send estimate + active compression + bin-packing
+- pbg also works in CLI and Claude Code MCP, not just VS Code
+
+### Why not LangSmith or Helicone?
+
+- Both require your prompts to leave your machine
+- Both are post-hoc — they log after the API call completes
+- pbg is local-first SQLite: no egress, air-gap safe
+- pbg enforces budgets with CLI exit codes (scriptable in CI)
+
+### Who should use all of them together?
+
+- Use caveman for shorter Claude Code responses
+- Use pbg for cost estimation, compression, and budget control
+- Use LangSmith for team-wide observability with cloud storage
 
 ## Install
 
@@ -100,7 +120,7 @@ Output: `{ "included": ["./a.py"], "dropped": [], "total_tokens": 1204, "savings
 **`check_budget_tool`** — input: `{ "project": "default", "period": "daily" }`  
 Output: `{ "remaining_tokens": 95190, "remaining_usd": 0.0, "pct_used": 4.81, "over_budget": false }`
 
-All eight tools: [docs/mcp-reference.md](docs/mcp-reference.md).
+All nine tools (including `read_session_tool` for live session stats): [docs/mcp-reference.md](docs/mcp-reference.md).
 
 ## Benchmarks (illustrative)
 
