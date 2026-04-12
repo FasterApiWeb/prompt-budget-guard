@@ -87,6 +87,15 @@ jobs:
             --cov-report=term-missing \
             --cov-report=xml:coverage.xml
 
+      - name: Compress script tests + coverage
+        run: |
+          python -m coverage run --rcfile=/dev/null \
+            -m pytest core/tests/test_compress_script.py \
+            --tb=short -q
+          python -m coverage report \
+            --include="*/scripts/compress.py" \
+            --fail-under=80
+
       - uses: actions/upload-artifact@v4
         if: matrix.python-version == '3.11'
         with:
