@@ -1,0 +1,74 @@
+# Prompt Budget Guard — model pricing reference
+# USD per 1 million tokens.  Updated 2026-04.
+# Canonical live source: core/pricing.toml (bundled into the wheel).
+# Cache rates: write = 125 % of input price, read = 10 % of input price.
+
+# ── Claude 4.x family ────────────────────────────────────────────────────────
+
+[models.claude-haiku-4-5]
+display_name        = "Claude Haiku 4.5"
+input_per_1m        = 0.80
+output_per_1m       = 4.00
+cache_write_per_1m  = 1.00
+cache_read_per_1m   = 0.08
+context_window      = 200000
+
+[models.claude-sonnet-4-6]
+display_name        = "Claude Sonnet 4.6"
+input_per_1m        = 3.00
+output_per_1m       = 15.00
+cache_write_per_1m  = 3.75
+cache_read_per_1m   = 0.30
+context_window      = 200000
+
+[models.claude-opus-4-6]
+display_name        = "Claude Opus 4.6"
+input_per_1m        = 15.00
+output_per_1m       = 75.00
+cache_write_per_1m  = 18.75
+cache_read_per_1m   = 1.50
+context_window      = 200000
+
+# ── Legacy family aliases (substring cost lookup) ─────────────────────────────
+
+[models.haiku]
+display_name        = "Haiku (alias)"
+input_per_1m        = 0.80
+output_per_1m       = 4.00
+cache_write_per_1m  = 1.00
+cache_read_per_1m   = 0.08
+context_window      = 200000
+
+[models.sonnet]
+display_name        = "Sonnet (alias)"
+input_per_1m        = 3.00
+output_per_1m       = 15.00
+cache_write_per_1m  = 3.75
+cache_read_per_1m   = 0.30
+context_window      = 200000
+
+[models.opus]
+display_name        = "Opus (alias)"
+input_per_1m        = 15.00
+output_per_1m       = 75.00
+cache_write_per_1m  = 18.75
+cache_read_per_1m   = 1.50
+context_window      = 200000
+
+# ── OpenAI (approximate list prices, for cross-provider comparison) ───────────
+
+[models.gpt-4o]
+display_name        = "GPT-4o"
+input_per_1m        = 5.00
+output_per_1m       = 15.00
+cache_write_per_1m  = 0.00
+cache_read_per_1m   = 2.50
+context_window      = 128000
+
+[models.gpt-4o-mini]
+display_name        = "GPT-4o mini"
+input_per_1m        = 0.15
+output_per_1m       = 0.60
+cache_write_per_1m  = 0.00
+cache_read_per_1m   = 0.075
+context_window      = 128000
