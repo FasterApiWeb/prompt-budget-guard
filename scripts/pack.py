@@ -38,11 +38,22 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 # Directories to skip entirely during recursive expansion
-_SKIP_DIRS: frozenset[str] = frozenset({
-    ".git", "node_modules", "__pycache__",
-    ".hg", ".svn", ".tox", ".mypy_cache", ".pytest_cache",
-    ".venv", "venv", "dist", "build",
-})
+_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "node_modules",
+        "__pycache__",
+        ".hg",
+        ".svn",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+    }
+)
 
 # Max file size to read (files larger than this are silently skipped)
 _MAX_FILE_BYTES = 1_048_576  # 1 MiB
@@ -216,14 +227,11 @@ def score_files(
 
     # --- document frequency per query term ---
     df: dict[str, int] = {
-        t: sum(1 for _, norm_tf in doc_tfs if norm_tf.get(t, 0.0) > 0)
-        for t in query_terms
+        t: sum(1 for _, norm_tf in doc_tfs if norm_tf.get(t, 0.0) > 0) for t in query_terms
     }
 
     # --- smoothed IDF ---
-    idf: dict[str, float] = {
-        t: math.log((n_docs + 1) / (df.get(t, 0) + 1)) for t in query_terms
-    }
+    idf: dict[str, float] = {t: math.log((n_docs + 1) / (df.get(t, 0) + 1)) for t in query_terms}
 
     # --- raw TF-IDF score with path bonus ---
     raw_scores: dict[Path, float] = {}
@@ -302,7 +310,7 @@ def resolve_pins(pin_args: list[str], all_files: list[Path]) -> set[Path]:
 class FileInfo(NamedTuple):
     path: Path
     tokens: int
-    score: float   # normalised [0, 1]
+    score: float  # normalised [0, 1]
     pinned: bool
 
 
@@ -380,13 +388,17 @@ examples:
   python pack.py src/ --budget 8000 --pin config.py --pin routes.py
 """,
     )
-    parser.add_argument("inputs",   nargs="+",          help="Files or directories to pack")
-    parser.add_argument("--budget", "-b", type=int, required=True,
-                        help="Maximum token budget")
-    parser.add_argument("--query",  "-q", default="",   help="Relevance query for scoring")
-    parser.add_argument("--pin",    "-p", action="append", default=[],
-                        metavar="FILE",
-                        help="Always include this file (may be repeated)")
+    parser.add_argument("inputs", nargs="+", help="Files or directories to pack")
+    parser.add_argument("--budget", "-b", type=int, required=True, help="Maximum token budget")
+    parser.add_argument("--query", "-q", default="", help="Relevance query for scoring")
+    parser.add_argument(
+        "--pin",
+        "-p",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Always include this file (may be repeated)",
+    )
 
     args = parser.parse_args()
 
@@ -429,27 +441,37 @@ examples:
     for path in (f for f in all_files if f in pinned_paths):
         tokens = token_counts[path]
         used_tokens += tokens
-        included.append(FileInfo(
-            path=path,
-            tokens=tokens,
-            score=scores.get(path, 0.0),
-            pinned=True,
-        ))
+        included.append(
+            FileInfo(
+                path=path,
+                tokens=tokens,
+                score=scores.get(path, 0.0),
+                pinned=True,
+            )
+        )
 
     # Fill remaining budget greedily from relevance-ranked candidates
     for path in non_pinned:
         tokens = token_counts[path]
         if used_tokens + tokens <= args.budget:
             used_tokens += tokens
-            included.append(FileInfo(
-                path=path, tokens=tokens,
-                score=scores.get(path, 0.0), pinned=False,
-            ))
+            included.append(
+                FileInfo(
+                    path=path,
+                    tokens=tokens,
+                    score=scores.get(path, 0.0),
+                    pinned=False,
+                )
+            )
         else:
-            dropped.append(FileInfo(
-                path=path, tokens=tokens,
-                score=scores.get(path, 0.0), pinned=False,
-            ))
+            dropped.append(
+                FileInfo(
+                    path=path,
+                    tokens=tokens,
+                    score=scores.get(path, 0.0),
+                    pinned=False,
+                )
+            )
 
     # ── 7. Print output ──────────────────────────────────────────────────────
     print(format_output(included, dropped, args.budget, cwd))

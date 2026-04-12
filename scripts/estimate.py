@@ -38,9 +38,9 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 _FALLBACK_PRICING: dict[str, dict[str, float | int]] = {
-    "haiku":  {"input_per_1m": 0.80,  "output_per_1m": 4.00,  "context_window": 200_000},
-    "sonnet": {"input_per_1m": 3.00,  "output_per_1m": 15.00, "context_window": 200_000},
-    "opus":   {"input_per_1m": 15.00, "output_per_1m": 75.00, "context_window": 200_000},
+    "haiku": {"input_per_1m": 0.80, "output_per_1m": 4.00, "context_window": 200_000},
+    "sonnet": {"input_per_1m": 3.00, "output_per_1m": 15.00, "context_window": 200_000},
+    "opus": {"input_per_1m": 15.00, "output_per_1m": 75.00, "context_window": 200_000},
 }
 
 _DISPLAY_NAMES = {"haiku": "Haiku", "sonnet": "Sonnet", "opus": "Opus"}
@@ -50,7 +50,7 @@ _DISPLAY_NAMES = {"haiku": "Haiku", "sonnet": "Sonnet", "opus": "Opus"}
 _OUTPUT_RATIO = 0.10
 
 # Window-utilisation thresholds
-_WARN_PCT     = 50.0  # exit code 1
+_WARN_PCT = 50.0  # exit code 1
 _CRITICAL_PCT = 80.0  # exit code 2
 
 # ---------------------------------------------------------------------------
@@ -84,8 +84,8 @@ def _load_pricing() -> dict[str, dict[str, float | int]]:
                 if "input_per_1m" not in row or "output_per_1m" not in row:
                     continue
                 parsed[str(name)] = {
-                    "input_per_1m":   float(row["input_per_1m"]),
-                    "output_per_1m":  float(row["output_per_1m"]),
+                    "input_per_1m": float(row["input_per_1m"]),
+                    "output_per_1m": float(row["output_per_1m"]),
                     "context_window": int(row.get("context_window", 200_000)),
                 }
 
@@ -140,11 +140,11 @@ def _calculate(
     results: dict[str, dict] = {}
     for family in ("haiku", "sonnet", "opus"):
         p = pricing[family]
-        input_rate  = float(p["input_per_1m"])
+        input_rate = float(p["input_per_1m"])
         output_rate = float(p["output_per_1m"])
         context_window = int(p["context_window"])
 
-        input_cost  = tokens * input_rate  / 1_000_000
+        input_cost = tokens * input_rate / 1_000_000
         # Use exact float arithmetic to preserve the x.5-of-input relationship
         output_cost = tokens * _OUTPUT_RATIO * output_rate / 1_000_000
 
@@ -158,11 +158,11 @@ def _calculate(
             warning = "ok"
 
         results[family] = {
-            "input_cost":     input_cost,
-            "output_cost":    output_cost,
+            "input_cost": input_cost,
+            "output_cost": output_cost,
             "tokens_out_est": max(1, int(tokens * _OUTPUT_RATIO)),
-            "window_pct":     window_pct,
-            "warning":        warning,
+            "window_pct": window_pct,
+            "warning": warning,
             "context_window": context_window,
         }
     return results
@@ -177,23 +177,21 @@ def _format_table(tokens: int, results: dict[str, dict]) -> str:
     lines: list[str] = []
     lines.append(f"Tokens:    {tokens:,}")
 
-    header = (
-        f"{'Model':<11}{'Input cost':<13}{'Output est.':<13}{'Window %':<11}Warning"
-    )
+    header = f"{'Model':<11}{'Input cost':<13}{'Output est.':<13}{'Window %':<11}Warning"
     lines.append(header)
 
     for family in ("haiku", "sonnet", "opus"):
         r = results[family]
         name = _DISPLAY_NAMES[family]
-        ic   = f"${r['input_cost']:.5f}"
-        oc   = f"${r['output_cost']:.5f}"
-        wp   = f"{r['window_pct']:.1f}%"
+        ic = f"${r['input_cost']:.5f}"
+        oc = f"${r['output_cost']:.5f}"
+        wp = f"{r['window_pct']:.1f}%"
         warn = r["warning"].upper()
         lines.append(f"{name:<11}{ic:<13}{oc:<13}{wp:<11}{warn}")
 
     # Cheapest vs most expensive (by input cost)
     costs = {f: results[f]["input_cost"] for f in ("haiku", "sonnet", "opus")}
-    cheapest      = min(costs, key=costs.__getitem__)
+    cheapest = min(costs, key=costs.__getitem__)
     most_expensive = max(costs, key=costs.__getitem__)
     if cheapest != most_expensive:
         savings = costs[most_expensive] - costs[cheapest]
@@ -216,15 +214,15 @@ def _format_json(tokens: int, results: dict[str, dict]) -> str:
     for family in ("haiku", "sonnet", "opus"):
         r = results[family]
         models_out[family] = {
-            "input_cost":     round(r["input_cost"],  8),
-            "output_cost":    round(r["output_cost"], 8),
+            "input_cost": round(r["input_cost"], 8),
+            "output_cost": round(r["output_cost"], 8),
             "tokens_out_est": r["tokens_out_est"],
-            "window_pct":     round(r["window_pct"],  4),
-            "warning":        r["warning"],
+            "window_pct": round(r["window_pct"], 4),
+            "warning": r["warning"],
             "context_window": r["context_window"],
         }
 
-    costs    = {f: results[f]["input_cost"] for f in ("haiku", "sonnet", "opus")}
+    costs = {f: results[f]["input_cost"] for f in ("haiku", "sonnet", "opus")}
     cheapest = min(costs, key=costs.__getitem__)
 
     levels = [r["warning"] for r in results.values()]
@@ -237,9 +235,9 @@ def _format_json(tokens: int, results: dict[str, dict]) -> str:
 
     return json.dumps(
         {
-            "tokens":        tokens,
-            "models":        models_out,
-            "cheapest":      cheapest,
+            "tokens": tokens,
+            "models": models_out,
+            "cheapest": cheapest,
             "warning_level": overall,
         }
     )
@@ -277,12 +275,13 @@ examples:
   python estimate.py --compare "text"
 """,
     )
-    parser.add_argument("prompt",   nargs="?",        help="Prompt text to estimate")
-    parser.add_argument("--file",   "-f",              help="Read prompt from file")
-    parser.add_argument("--stdin",  action="store_true", help="Read prompt from stdin")
-    parser.add_argument("--compare", action="store_true",
-                        help="Show all 3 models side by side (default behaviour)")
-    parser.add_argument("--json",   action="store_true", help="Machine-readable JSON output")
+    parser.add_argument("prompt", nargs="?", help="Prompt text to estimate")
+    parser.add_argument("--file", "-f", help="Read prompt from file")
+    parser.add_argument("--stdin", action="store_true", help="Read prompt from stdin")
+    parser.add_argument(
+        "--compare", action="store_true", help="Show all 3 models side by side (default behaviour)"
+    )
+    parser.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
     args = parser.parse_args()
 
@@ -306,7 +305,7 @@ examples:
         sys.exit(1)
 
     pricing = _load_pricing()
-    tokens  = _count_tokens(text)
+    tokens = _count_tokens(text)
     results = _calculate(tokens, pricing)
 
     if args.json:
