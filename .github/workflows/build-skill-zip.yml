@@ -1,0 +1,58 @@
+name: Build Skill ZIP
+
+on:
+  push:
+    branches:
+      - main
+  release:
+    types: [published]
+
+permissions:
+  contents: write   # needed to attach assets to releases
+
+jobs:
+  build:
+    name: Package prompt-budget-guard skill
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── 1. checkout ──────────────────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── 2. create ZIP ────────────────────────────────────────────────────────
+      - name: Create skill ZIP
+        run: |
+          zip -r prompt-budget-guard.zip skills/prompt-budget-guard/
+          echo "ZIP contents:"
+          unzip -l prompt-budget-guard.zip
+
+      # ── 3. validate ZIP ──────────────────────────────────────────────────────
+      - name: Validate ZIP integrity
+        run: unzip -t prompt-budget-guard.zip
+
+      # ── 4. generate SHA256 checksum ──────────────────────────────────────────
+      - name: Generate SHA256 checksum
+        run: |
+          sha256sum prompt-budget-guard.zip > prompt-budget-guard.zip.sha256
+          echo "Checksum:"
+          cat prompt-budget-guard.zip.sha256
+
+      # ── 5. upload artifact (every push) ─────────────────────────────────────
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: prompt-budget-guard-skill
+          path: |
+            prompt-budget-guard.zip
+            prompt-budget-guard.zip.sha256
+          retention-days: 30
+
+      # ── 6. attach to GitHub release (release events only) ────────────────────
+      - name: Attach ZIP and checksum to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            prompt-budget-guard.zip
+            prompt-budget-guard.zip.sha256
