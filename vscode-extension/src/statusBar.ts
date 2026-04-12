@@ -10,6 +10,7 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 
 import { pbgExecSync, resolvePbgExecutable } from "./pbgClient";
+import type { SessionStats } from "./sessionWatcher";
 
 const POLL_MS = 60_000;
 
@@ -41,6 +42,10 @@ export class StatusBarController implements vscode.Disposable {
   private readonly item: vscode.StatusBarItem;
   private readonly disposables: vscode.Disposable[] = [];
   private interval: NodeJS.Timeout | undefined;
+  // Cached values so _render() can update the bar without a subprocess call
+  private _lastSpend = 0;
+  private _lastDenomUsd = 0;
+  private _sessionStats: SessionStats | null = null;
 
   constructor(private readonly onAfterRefresh: () => void) {
     this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
@@ -78,6 +83,16 @@ export class StatusBarController implements vscode.Disposable {
     void this.refresh();
   }
 
+  /**
+   * Push the latest live-session stats from SessionWatcher.
+   * Immediately re-renders the status bar text with cached daily totals —
+   * no subprocess is spawned.
+   */
+  setSessionStats(stats: SessionStats | null): void {
+    this._sessionStats = stats;
+    this._render();
+  }
+
   private async refresh(): Promise<void> {
     const cfg = vscode.workspace.getConfiguration("pbg");
     const pbgPath = resolvePbgExecutable(cfg.get<string>("executablePath"));
@@ -99,10 +114,34 @@ export class StatusBarController implements vscode.Disposable {
       }
     }
 
+    this._lastSpend = spend;
+    this._lastDenomUsd = denomUsd;
+    this._render();
+    this.onAfterRefresh();
+  }
+
+  private _render(): void {
+    const spend = this._lastSpend;
+    const denomUsd = this._lastDenomUsd;
+    const session = this._sessionStats;
+
     const spendStr = spend.toFixed(2);
+
+    if (session !== null) {
+      const sessionStr = session.costUsd.toFixed(2);
+      if (denomUsd > 0) {
+        this.item.text =
+          `[pbg] session: $${sessionStr} | today: $${spendStr} / $${denomUsd.toFixed(2)}`;
+      } else {
+        this.item.text = `[pbg] session: $${sessionStr} | today: $${spendStr}`;
+      }
+    } else if (denomUsd > 0) {
+      this.item.text = `pbg: $${spendStr} / $${denomUsd.toFixed(2)}`;
+    } else {
+      this.item.text = `pbg: $${spendStr} today`;
+    }
+
     if (denomUsd > 0) {
-      const denomStr = denomUsd.toFixed(2);
-      this.item.text = `pbg: $${spendStr} / $${denomStr}`;
       const ratio = spend / denomUsd;
       if (ratio >= 0.8) {
         this.item.color = new vscode.ThemeColor("statusBarItem.errorForeground");
@@ -112,11 +151,9 @@ export class StatusBarController implements vscode.Disposable {
         this.item.color = new vscode.ThemeColor("statusBarItem.prominentForeground");
       }
     } else {
-      this.item.text = `pbg: $${spendStr} today`;
       this.item.color = undefined;
     }
     this.item.show();
-    this.onAfterRefresh();
   }
 }
 
