@@ -28,6 +28,8 @@ nav:
   - VS Code extension: vscode-extension.md
   - MCP reference: mcp-reference.md
   - Contributing: CONTRIBUTING.md
+  - Claude Projects Template: claude-projects-template.md
+  - Project Instructions Variants: project-instructions-variants.md
 
 markdown_extensions:
   - pymdownx.superfences
