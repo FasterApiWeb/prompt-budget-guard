@@ -11,6 +11,7 @@ Estimate tokens and dollars before you send, pack files into a budget, track spe
 [![PyPI downloads](https://img.shields.io/pypi/dm/prompt-budget-guard)](https://pypi.org/project/prompt-budget-guard/)
 [![VSIX](https://img.shields.io/badge/VSIX-0.1.0-blue)](https://github.com/FasterApiWeb/prompt-budget-guard/releases) <!-- version matches vscode-extension/package.json -->
 [![Not a log reader](https://img.shields.io/badge/not_a-log_reader-red)](#why-not-x)
+[![Skill: install in 1 line](https://img.shields.io/badge/skill-install%20in%201%20line-blueviolet)](https://raw.githubusercontent.com/FasterApiWeb/prompt-budget-guard/main/install-skill.sh)
 
 ## Why not X?
 
@@ -67,6 +68,94 @@ curl -fsSL https://github.com/FasterApiWeb/prompt-budget-guard/releases/latest/d
 ```
 
 Set `PBG_DB` if you want the SQLite file outside the cwd (default `usage.db`).
+
+## Use as a Skill
+
+### Install in Claude Code
+
+**One-line install:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/FasterApiWeb/prompt-budget-guard/main/install-skill.sh | bash
+```
+
+**Manual steps:**
+1. Download the latest `prompt-budget-guard.zip` from [GitHub Releases](https://github.com/FasterApiWeb/prompt-budget-guard/releases/latest).
+2. Unzip into `~/.claude/skills/prompt-budget-guard/` (or `.claude/skills/` for a project-scoped install).
+3. Restart Claude Code.
+
+**Verify:** type `/pbg` in Claude Code — a skill command menu should appear.
+
+### Install in claude.ai
+
+1. Go to [Settings → Capabilities](https://claude.ai/settings/capabilities) and enable **Code execution and file creation**.
+2. Go to [Settings → Customize → Skills](https://claude.ai/settings/customize) and click **+** → **Create skill**.
+3. Upload `prompt-budget-guard.zip` from [GitHub Releases](https://github.com/FasterApiWeb/prompt-budget-guard/releases/latest) and wait for processing (10–30 s).
+4. Toggle `prompt-budget-guard` **ON** in the Skills list, then open a new chat and type `/pbg` to verify.
+
+Full walkthrough: [docs/claudeai-skill-guide.md](docs/claudeai-skill-guide.md).
+
+### Use in Claude Projects
+
+1. Open your Project and click **Instructions → Edit**.
+2. Paste the template from [docs/claude-projects-template.md](docs/claude-projects-template.md).
+
+**Minimal 200-token variant** (paste directly into Project Instructions):
+
+```
+## pbg — Prompt Budget Guard
+
+Pricing (USD / 1M tok): haiku-4.5 $0.80 in / $4.00 out · sonnet-4.6 $3.00 / $15.00 · opus-4.6 $15.00 / $75.00
+Cost formula: (N_in/1M × rate_in) + (N_in×0.20/1M × rate_out)
+
+Auto-estimate when prompt >1 000 tok, doc analysis, or user asks about cost.
+Output: [pbg estimate]  ~{N} tok · ${cost:.4f} · {pct:.1f}% window · {model}
+
+Compress: strip filler ("I would like you to", "Please note that", "As mentioned above", etc.).
+Never modify code blocks, URLs, or numbers.
+Budget: warn >$0.05/call · confirm >$0.10/call · warn >70% context · critical >90%.
+```
+
+### Use in Claude API
+
+**Pattern 1 — system prompt injection** (quickest, ~300-token overhead per call):
+
+```python
+from pathlib import Path
+import anthropic
+
+SKILL_TEXT = Path("~/.claude/skills/prompt-budget-guard/SKILL.md").expanduser().read_text()
+client = anthropic.Anthropic()
+response = client.messages.create(
+    model="claude-sonnet-4-6", max_tokens=1024,
+    system=SKILL_TEXT,
+    messages=[{"role": "user", "content": "Estimate cost for a 5 000-token prompt to Opus 4.6."}],
+)
+```
+
+All patterns (native Skills API, pre-send budget guard): [docs/api-skill-guide.md](docs/api-skill-guide.md).
+
+### What the skill does
+
+| Command | Description |
+|---|---|
+| `/pbg` | Open the skill command menu |
+| `/estimate` | Token count + cost table across models |
+| `/pack` | Fit files into a token budget (BM25-ranked) |
+| `/compress` | Strip filler phrases and deduplicate sentences |
+| `/recommend` | Suggest the cheapest model for a task |
+| `/budget` | Set a per-session or daily spend ceiling |
+| `/report` | Session cost summary |
+
+**Natural language triggers** (no slash needed):
+
+- "How many tokens is this prompt?" → auto-estimates and shows cost table
+- "This is getting expensive, compress it" → runs `/compress`
+- "Which model should I use for this?" → runs `/recommend`
+- "Don't let me spend more than $0.10 today" → runs `/budget`
+- "Show me my spend so far" → runs `/report`
+
+**Works with:** claude.ai · Claude Code · Claude Projects · Claude API
 
 ## VS Code
 
