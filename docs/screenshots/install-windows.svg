@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 320" role="img" aria-label="PowerShell — install">
+  <style>
+    .bg { fill: #0f1220; }
+    .bar { fill: #1b1f33; }
+    .dot-r { fill: #ff5f56; }
+    .dot-y { fill: #ffbd2e; }
+    .dot-g { fill: #27c93f; }
+    .title { fill: #cfd2e3; font: 600 13px "SF Mono", "JetBrains Mono", monospace; }
+    .prompt { fill: #7ee787; font: 600 14px "SF Mono", "JetBrains Mono", monospace; }
+    .cmd { fill: #ffffff; font: 600 14px "SF Mono", "JetBrains Mono", monospace; }
+    .out { fill: #9fa5c0; font: 400 13px "SF Mono", "JetBrains Mono", monospace; }
+    .ok  { fill: #7ee787; font: 600 13px "SF Mono", "JetBrains Mono", monospace; }
+  </style>
+  <rect class="bg" width="760" height="320" rx="10" ry="10"/>
+  <rect class="bar" width="760" height="28" rx="10" ry="10"/>
+  <circle class="dot-r" cx="16" cy="14" r="5"/>
+  <circle class="dot-y" cx="32" cy="14" r="5"/>
+  <circle class="dot-g" cx="48" cy="14" r="5"/>
+  <text class="title" x="380" y="18" text-anchor="middle">PowerShell — install</text>
+  <text class="prompt" x="20" y="60">$</text><text class="cmd" x="40" y="60">iwr -useb .../install.ps1 | iex</text>
+  <text class="out" x="20" y="82">Detected windows-amd64</text>
+  <text class="out" x="20" y="104">Downloading pbg-windows-amd64.exe ...</text>
+  <text class="ok" x="20" y="126">Installed to C:\Users\you\bin\pbg.exe</text>
+</svg>
