@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 320" role="img" aria-label="GitHub Releases">
+  <style>
+    .bg { fill: #13172b; }
+    .hdr { fill: #1f2442; }
+    .title { fill: #ffffff; font: 700 16px "Inter", sans-serif; }
+    .sub { fill: #9fa5c0; font: 400 13px "Inter", sans-serif; }
+    .chip { fill: #27c93f; }
+    .chip-t { fill: #0f1220; font: 700 11px "Inter", sans-serif; }
+    .row { fill: #9fa5c0; font: 500 13px "Inter", sans-serif; }
+    .val { fill: #ffffff; font: 700 13px "Inter", sans-serif; }
+    .bar { fill: #3347ff; }
+    .bar-bg { fill: #2a2f4c; }
+  </style>
+  <rect class="bg" width="760" height="320" rx="10" ry="10"/>
+  <rect class="hdr" width="760" height="56" rx="10" ry="10"/>
+  <text class="title" x="20" y="34">GitHub Releases</text>
+  <text class="sub" x="20" y="50">prompt-budget-guard v0.3.0</text>
+  <text class="row" x="20" y="96">prompt-budget-guard.zip</text>
+  <text class="val" x="740" y="96" text-anchor="end">41 kB</text>
+  <rect class="bar-bg" x="20" y="102" width="720" height="6" rx="3"/>
+  <rect class="bar" x="20" y="102" width="72" height="6" rx="3"/>
+  <text class="row" x="20" y="136">pbg-linux-amd64</text>
+  <text class="val" x="740" y="136" text-anchor="end">12 MB</text>
+  <rect class="bar-bg" x="20" y="142" width="720" height="6" rx="3"/>
+  <rect class="bar" x="20" y="142" width="216" height="6" rx="3"/>
+  <text class="row" x="20" y="176">pbg-macos-arm64</text>
+  <text class="val" x="740" y="176" text-anchor="end">11 MB</text>
+  <rect class="bar-bg" x="20" y="182" width="720" height="6" rx="3"/>
+  <rect class="bar" x="20" y="182" width="201" height="6" rx="3"/>
+</svg>

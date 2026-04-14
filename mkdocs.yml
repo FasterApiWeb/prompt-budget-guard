@@ -1,5 +1,5 @@
 site_name: Prompt Budget Guard
-site_description: Token cost layer — CLI, VS Code, MCP
+site_description: Token cost layer — CLI, VS Code, MCP, Skill
 repo_url: https://github.com/FasterApiWeb/prompt-budget-guard
 repo_name: FasterApiWeb/prompt-budget-guard
 edit_uri: edit/main/docs/
@@ -19,20 +19,59 @@ theme:
         name: Light mode
   features:
     - navigation.tabs
+    - navigation.sections
+    - navigation.top
     - content.code.copy
+    - content.tabs.link
 
 nav:
   - Home: index.md
   - Quickstart: quickstart.md
-  - CLI reference: cli-reference.md
-  - VS Code extension: vscode-extension.md
-  - MCP reference: mcp-reference.md
+  - Installation:
+      - Overview: installation/index.md
+      - Linux: installation/linux.md
+      - macOS: installation/macos.md
+      - Windows: installation/windows.md
+      - Docker: installation/docker.md
+      - From source: installation/from-source.md
+      - Troubleshooting: installation/troubleshooting.md
+  - Tutorials:
+      - Overview: tutorials/index.md
+      - CLI: tutorials/cli.md
+      - VS Code: tutorials/vscode.md
+      - Claude Code (MCP): tutorials/mcp.md
+      - Claude.ai Skill: tutorials/claudeai.md
+      - Python library: tutorials/library.md
+  - Features:
+      - Overview: features/index.md
+      - Output-shape compression: features/output-compression.md
+      - Code-review graph: features/code-review-graph.md
+      - Cache hint planner: features/cache-hints.md
+      - Prompt linting: features/prompt-linting.md
+      - Multi-project budgets: features/multi-project.md
+  - Reference:
+      - CLI reference: cli-reference.md
+      - VS Code extension: vscode-extension.md
+      - MCP reference: mcp-reference.md
+      - Architecture: architecture.md
+  - Benchmarks: benchmarks.md
+  - Skill guides:
+      - Claude.ai skill: claudeai-skill-guide.md
+      - Claude API skill: api-skill-guide.md
+      - Projects template: claude-projects-template.md
+      - Projects variants: project-instructions-variants.md
   - Contributing: CONTRIBUTING.md
-  - Claude Projects Template: claude-projects-template.md
-  - Project Instructions Variants: project-instructions-variants.md
 
 markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
   - pymdownx.superfences
+  - pymdownx.details
+  - pymdownx.tabbed:
+      alternate_style: true
   - tables
+  - toc:
+      permalink: true
 
 strict: true

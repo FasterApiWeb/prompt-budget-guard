@@ -45,29 +45,29 @@ Estimate tokens and dollars before you send, pack files into a budget, track spe
 
 ## Install
 
-Pick one path. Monorepo contributors should `git clone` and `make install-all` instead.
-
-**pip**
+**One line, every platform** — the installer auto-detects your OS and architecture and drops a single `pbg` binary on your `PATH`.
 
 ```bash
-pip install prompt-budget-guard pbg-cli pbg-mcp   # when published; from clone: pip install -e ./core -e ./cli -e ./mcp
-pbg install --all
+curl -fsSL https://raw.githubusercontent.com/FasterApiWeb/prompt-budget-guard/main/install.sh | sh
 ```
 
-**brew**
+Windows PowerShell: `iwr -useb https://raw.githubusercontent.com/FasterApiWeb/prompt-budget-guard/main/install.ps1 | iex`
+
+Per-platform walkthroughs with screenshots: [Linux](docs/installation/linux.md) · [macOS](docs/installation/macos.md) · [Windows](docs/installation/windows.md) · [Docker](docs/installation/docker.md) · [From source](docs/installation/from-source.md).
+
+### Other paths
 
 ```bash
-brew install prompt-budget-guard   # formula ships when published upstream
+pip install prompt-budget-guard pbg-cli pbg-mcp   # pip (Python 3.11+)
+brew install fasterapiweb/pbg/prompt-budget-guard # macOS Homebrew
+pbg install --all                                 # wire CLI + VS Code + Claude Code MCP
 ```
 
-**binary**
-
-```bash
-curl -fsSL https://github.com/FasterApiWeb/prompt-budget-guard/releases/latest/download/install-pbg.sh | sh
-# Until the install script exists: grab `pbg-linux-amd64` / `pbg-macos-arm64` / `pbg-windows-amd64.exe` from GitHub Releases.
-```
+**Monorepo contributors** — `git clone && make install-all`. One tree, four packages (`core/`, `cli/`, `mcp/`, `vscode-extension/`) sharing a single version, lint, test, and release pipeline.
 
 Set `PBG_DB` if you want the SQLite file outside the cwd (default `usage.db`).
+
+![Single-command install](docs/screenshots/install-oneliner.svg)
 
 ## Use as a Skill
 
@@ -211,6 +211,24 @@ Output: `{ "remaining_tokens": 95190, "remaining_usd": 0.0, "pct_used": 4.81, "o
 
 All nine tools (including `read_session_tool` for live session stats): [docs/mcp-reference.md](docs/mcp-reference.md).
 
+## Features
+
+| Feature | What it does | Surface |
+|---|---|---|
+| **Estimate** | Pre-send token + cost across Haiku / Sonnet / Opus | CLI · VS Code · MCP · Skill |
+| **Pack** | BM25-rank files and fit them into a token budget | CLI · MCP |
+| **Compress** | Strip filler phrases and duplicate sentences (input) | CLI · MCP · Skill |
+| **Caveman mode** (new) | Shape Claude's **output** to be terser (25–55% output savings) — inspired by [JuliusBrussee/caveman](https://github.com/JuliusBrussee/caveman) | CLI · MCP · VS Code |
+| **Review graph** (new) | Graph-based PR review — topologically packs each node with its callers and emits structured findings — inspired by [tirth8205/code-review-graph](https://github.com/tirth8205/code-review-graph) | CLI · MCP · VS Code |
+| **Cache hints** | Suggest cache-boundary cuts for Claude prompt caching | CLI · MCP |
+| **Lint** | Static rules for wasted tokens, duplicate sentences, bad JSON fences | CLI (CI gate) |
+| **Multi-project budgets** | Daily / monthly limits per project, CI-enforced | CLI · VS Code · MCP |
+| **Tracker + dashboard** | Local SQLite + static HTML dashboard, no egress | CLI · VS Code |
+
+Everything composes: `pbg compress | pbg caveman | pbg estimate` pipes one feature into the next and rolls the savings into the same `pbg report`.
+
+Full feature docs: [docs/features/](docs/features/index.md).
+
 ## Benchmarks (illustrative)
 
 Local `scripts/benchmark.py --suite estimator` measures latency, not dollar savings. The table below shows **token economics** from library behaviour (same prompt; “after” = compressed or packed).
@@ -254,8 +272,40 @@ All three shells call the same library or spawn `pbg`; MCP tools log `surface="m
 | **v1.0** | Stable JSON schemas, semver guarantees, migration guide from ad-hoc scripts. |
 | **v1.1** | Team sync (optional remote aggregate), richer pack strategies, editor tests in CI. |
 
-## Contributing & license
+## Documentation
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Documentation is built with MkDocs: `pip install mkdocs-material && python -m mkdocs build --strict`.
+Full MkDocs site: **[fasterapiweb.github.io/prompt-budget-guard](https://fasterapiweb.github.io/prompt-budget-guard)** (also buildable locally).
+
+```bash
+pip install mkdocs-material
+python -m mkdocs serve     # http://127.0.0.1:8000
+python -m mkdocs build --strict
+```
+
+Site map:
+
+- [Quickstart](docs/quickstart.md)
+- [Installation](docs/installation/index.md) — Linux / macOS / Windows / Docker / source
+- [Tutorials](docs/tutorials/index.md) — CLI / VS Code / MCP / Skill / Library
+- [Features](docs/features/index.md) — caveman · review graph · cache hints · lint · multi-project
+- [Benchmarks](docs/benchmarks.md)
+- [Architecture](docs/architecture.md)
+- [Contributing](CONTRIBUTING.md)
+
+## Contributing
+
+We welcome PRs on every surface. The short version:
+
+```bash
+git clone https://github.com/FasterApiWeb/prompt-budget-guard.git
+cd prompt-budget-guard
+make install-dev    # editable install + pre-commit hooks
+make test lint      # run before pushing
+make benchmark BENCH_MODE=savings   # required for perf-sensitive PRs
+```
+
+Every PR must keep the savings benchmark ≥ 35% average (and ≥ 25% on every scenario) — this CI gate is what guarantees pbg never quietly regresses into costing users money. Full contributor guide: [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
 
 Licensed under the MIT License — see [LICENSE](LICENSE).
