@@ -3,43 +3,41 @@
 # Updated manually or by scripts/update_pricing.py (Anthropic public pricing page).
 
 [models.claude-haiku-4-5]
-input_per_1m = 0.80
-output_per_1m = 4.00
-context_window = 200000
-
-[models.claude-sonnet-4-6]
-input_per_1m = 3.00
-output_per_1m = 15.00
+input_per_1m = 1.0
+output_per_1m = 5.0
 context_window = 200000
 
 [models.claude-opus-4-6]
-input_per_1m = 15.00
-output_per_1m = 75.00
+input_per_1m = 5.0
+output_per_1m = 25.0
 context_window = 200000
 
-# Legacy family aliases (substring cost lookup)
-[models.haiku]
-input_per_1m = 0.80
-output_per_1m = 4.00
+[models.claude-sonnet-4-6]
+input_per_1m = 3.0
+output_per_1m = 15.0
 context_window = 200000
 
-[models.sonnet]
-input_per_1m = 3.00
-output_per_1m = 15.00
-context_window = 200000
-
-[models.opus]
-input_per_1m = 15.00
-output_per_1m = 75.00
-context_window = 200000
-
-# OpenAI (approximate list prices)
 [models.gpt-4o]
-input_per_1m = 5.00
-output_per_1m = 15.00
+input_per_1m = 5.0
+output_per_1m = 15.0
 context_window = 128000
 
 [models.gpt-4o-mini]
 input_per_1m = 0.15
-output_per_1m = 0.60
+output_per_1m = 0.6
 context_window = 128000
+
+[models.haiku]
+input_per_1m = 1.0
+output_per_1m = 5.0
+context_window = 200000
+
+[models.opus]
+input_per_1m = 5.0
+output_per_1m = 25.0
+context_window = 200000
+
+[models.sonnet]
+input_per_1m = 3.0
+output_per_1m = 15.0
+context_window = 200000
